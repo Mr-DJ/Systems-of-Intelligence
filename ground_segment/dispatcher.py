@@ -71,7 +71,7 @@ class Resolved:
 
 
 def load_spec(path: Path | str | None = None) -> dict:
-    """Read the server's action schema into {"actions": {kind: {"required", "fields"}}, "enums": {...}}.
+    """Read the server's action schema into {"actions": {kind: {"required", "fields"}}, "enums": {...}, "types": {...}}.
 
     Uses the downloaded spacerace-docs/schema.json when present, else the copy committed next to this file.
     """
@@ -80,30 +80,75 @@ def load_spec(path: Path | str | None = None) -> dict:
     raw = json.loads(Path(path).read_text())
     actions = {a["kind"]: {"required": [f for f in a["required"] if f != "kind"], "fields": dict(a["fields"])}
                for a in raw["actions"]}
-    return {"actions": actions, "enums": raw.get("enums", {})}
+    return {"actions": actions, "enums": raw.get("enums", {}), "types": raw.get("types", {})}
 
 
-def _type_error(value, type_str: str, enums: dict) -> str | None:
+def _struct_error(value, fields: dict, enums: dict, types: dict, all_required: bool = False) -> str | None:
+    """First problem inside a nested object (StageSpec, FairingSpec, one P2pTerms variant, ...)."""
+    if not isinstance(value, dict):
+        return "must be an object"
+    for name, inner in value.items():
+        if name not in fields:
+            return f"has unknown field {name!r}"
+        if inner is None and _optional(fields[name]):
+            continue
+        problem = _type_error(inner, fields[name], enums, types)
+        if problem:
+            return f"field {name!r} {problem}"
+    if all_required:
+        for name in fields:
+            if name not in value:
+                return f"is missing field {name!r}"
+    return None
+
+
+def _type_error(value, type_str: str, enums: dict, types: dict | None = None) -> str | None:
+    types = types or {}
     base = type_str.split(" (", 1)[0].replace("| null", "").strip().rstrip("?")
     if base.startswith("Option<"):
         base = base[len("Option<"):-1]
     is_num = isinstance(value, (int, float)) and not isinstance(value, bool)
     if base == "f64":
         return None if is_num else "must be a number"
-    if base in ("u64", "u8", "usize"):
+    if base in ("u64", "u32", "u16", "u8", "usize"):
         return None if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else "must be an integer >= 0"
     if base == "bool":
         return None if isinstance(value, bool) else "must be true or false"
     if base.startswith("Vec<"):
-        return None if isinstance(value, list) else "must be a list"
+        if not isinstance(value, list):
+            return "must be a list"
+        inner = base[len("Vec<"):-1]
+        if inner in types:  # a list of nested objects: check each one
+            for i, item in enumerate(value):
+                problem = _type_error(item, inner, enums, types)
+                if problem:
+                    return f"[{i}] {problem}"
+        return None
     if base.startswith("BTreeMap<"):
-        return None if isinstance(value, dict) else "must be an object"
-    allowed = enums.get(_ENUM_TYPES.get(base, "")) or (base.split("|") if "|" in base else None)
+        if not isinstance(value, dict):
+            return "must be an object"
+        key_type, _, value_type = base[len("BTreeMap<"):-1].partition(",")
+        for k, v in value.items():
+            problem = _type_error(k, key_type.strip(), enums, types) or _type_error(v, value_type.strip(), enums, types)
+            if problem:
+                return f"entry {k!r} {problem}"
+        return None
+    if base == "P2pTerms" and base in types:  # tagged by `kind`; every field of the variant is required
+        if not isinstance(value, dict):
+            return "must be an object"
+        variant = types[base].get(value.get("kind"))
+        if variant is None:
+            return f"kind must be one of {sorted(types[base])}"
+        return _struct_error(value, variant, enums, types, all_required=True)
+    if base in types:
+        fields = {k: v for k, v in types[base].items() if isinstance(v, str)}  # numbers there are limits, not fields
+        return _struct_error(value, fields, enums, types)
+    allowed = enums.get(_ENUM_TYPES.get(base, "")) or ([p.strip() for p in base.split("|")] if "|" in base else None)
     if allowed:
         return None if value in allowed else f"must be one of {sorted(allowed)}"
     if base == "string" or base.endswith("Id"):
         return None if isinstance(value, str) else "must be a string"
-    return None  # nested specs (StageSpec, P2pTerms, ...): the server checks those
+    return None  # a literal (a variant's own `kind`) or a type this copy of the schema does not describe
 
 
 def _optional(type_str: str) -> bool:
@@ -126,7 +171,7 @@ def validate_action(action: dict, spec: dict) -> list[str]:
             continue
         if value is None and _optional(shape["fields"][name]) and name not in shape["required"]:
             continue
-        problem = _type_error(value, shape["fields"][name], spec["enums"])
+        problem = _type_error(value, shape["fields"][name], spec["enums"], spec.get("types"))
         if problem:
             errors.append(f"{kind}.{name} {problem}")
     if kind == "spot_trade" and not errors and abs(action["delta_tonnes"]) > MAX_SPOT_TRADE_T:
