@@ -730,5 +730,87 @@
    "low_energy"
   ]
  },
- "source": "GET /v1/schema, actions and enums only; refresh with scripts/connect_spacerace.sh then copy"
+ "source": "GET /v1/schema, actions, enums and types only; refresh with scripts/connect_spacerace.sh then copy",
+ "types": {
+  "ConsortiumLegSpec": {
+   "assigned_company_id": "Option<CompanyId>",
+   "commodity": "Option<Commodity>",
+   "description": "string",
+   "kind": "commodity_delivery | sustained_power | relay_coverage | body_survey",
+   "min_bandwidth": "Option<f64>",
+   "min_kw": "Option<f64>",
+   "node_id": "string",
+   "quantity": "Option<f64>",
+   "share_bps": "u16 (legs across consortium must sum to 10000)",
+   "sustain_ticks": "Option<u64>"
+  },
+  "FairingSpec": {
+   "diameter_m": "f64 (<= 9.5m on Earth)",
+   "length_m": "f64",
+   "mass_t": "f64 (default 0.0)",
+   "max_q_pa": "f64 (default 52000.0 Pa)"
+  },
+  "HeatshieldSpec": {
+   "ablator_mass_t": "f64",
+   "diameter_m": "f64 (0.0 = unshielded)",
+   "has_chutes": "bool",
+   "lift_to_drag": "f64 (0.0..=0.65)"
+  },
+  "P2pTerms": {
+   "blueprint_license": {
+    "blueprint_id": "BlueprintId (parametric vehicle or modular blueprint)",
+    "kind": "blueprint_license"
+   },
+   "commodity_delivery": {
+    "commodity": "Commodity",
+    "kind": "commodity_delivery",
+    "node_id": "string",
+    "quantity": "f64"
+   },
+   "haulage": {
+    "commodity": "Commodity",
+    "from_node": "string",
+    "kind": "haulage",
+    "quantity": "f64",
+    "to_node": "string"
+   },
+   "power_sla": {
+    "kind": "power_sla",
+    "min_kw": "f64",
+    "node_id": "string",
+    "sustain_ticks": "u64"
+   },
+   "software_license": {
+    "kind": "software_license",
+    "program_id": "ProgramId (compiled flight or site_autonomy program)"
+   },
+   "survey_data_transfer": {
+    "kind": "survey_data_transfer",
+    "node_id": "string"
+   }
+  },
+  "StageSpec": {
+   "dry_mass_t": "f64 (default 0.0 -> computed from physical tank_mass_frac + engine TWR + recovery kit)",
+   "engine_count": "u32 (1..=33 for chemical/lh2_ntp; 1..=12 for xenon_hall)",
+   "name": "string",
+   "nozzle_expansion_ratio": "f64 (8.0..=120.0)",
+   "propellant": "kerolox | methalox | hydrolox | lh2_ntp | xenon_hall",
+   "propellant_mass_t": "f64 ((0.1, 650.0]t on Stage 1; (0.1, 320.0]t on Stage 2+; (0.05, 240.0]t for xenon_hall)",
+   "reusable": "bool (default false)",
+   "stage1_max_propellant_t": 650.0,
+   "stage1_max_total_thrust_kn": 26000.0,
+   "stage2_max_propellant_t": 320.0,
+   "stage2_max_total_thrust_kn": 12000.0,
+   "thrust_per_engine_kn": "f64 ((0.05, 5000.0] kN for chemical/lh2_ntp; (0.0, 0.05] kN [<= 50 N] for xenon_hall)",
+   "xenon_hall_max_propellant_t": 240.0
+  },
+  "UtilityTariff": {
+   "depot_price_per_t": "BTreeMap<Commodity, f64>",
+   "pad_fee_per_landing": "Option<f64>",
+   "power_price_per_kwh": "Option<f64>",
+   "public_access": "bool (default false)",
+   "relay_price_per_cmd": "Option<f64>",
+   "shipyard_fee_per_t": "Option<f64>"
+  }
+ }
 }

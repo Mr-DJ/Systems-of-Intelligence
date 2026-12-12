@@ -144,7 +144,6 @@ TYPOS = {
 }
 
 
-@pytest.mark.xfail(strict=True, reason=BUG + "unknown nested field passes; the server rejects the batch")
 @pytest.mark.parametrize("case", sorted(TYPOS))
 def test_unknown_nested_field_rejected(spec, case):
     assert dispatcher.validate_action(TYPOS[case], spec) != []
@@ -164,7 +163,6 @@ BAD_VALUES = {
 }
 
 
-@pytest.mark.xfail(strict=True, reason=BUG + "wrong nested type or enum value passes")
 @pytest.mark.parametrize("case", sorted(BAD_VALUES))
 def test_bad_nested_value_rejected(spec, case):
     assert dispatcher.validate_action(BAD_VALUES[case], spec) != []
