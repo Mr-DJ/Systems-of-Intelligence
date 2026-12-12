@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kevin Swarm: story, architecture, strategy</title>
+<style>
+  html, body { margin: 0; background: #05070b; height: 100%; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 56.25vw; max-height: 100vh; max-width: 177.78vh; margin: auto; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<script>
+// A 47-second animated film drawn on one canvas. Everything is a pure function of time, so
+// window.renderAt(seconds) draws any frame exactly; that is how the video is captured.
+const W = 1920, H = 1080, DURATION = 47;
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+const INK = '#eef2f7', DIM = '#8f9bb0', BLUE = '#338ced', TEAL = '#00b894', RED = '#eb6263', GOLD = '#fbb315';
+const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const ease = t => { t = clamp(t); return t * t * (3 - 2 * t); };
+const out3 = t => 1 - Math.pow(1 - clamp(t), 3);
+const span = (t, a, b) => clamp((t - a) / (b - a));
+function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+
+// ---------- shared scenery ----------
+const starRand = rng(7);
+const STARS = Array.from({ length: 420 }, () => ({ x: starRand() * W, y: starRand() * H, r: 0.4 + starRand() * 1.6, p: starRand() * 6.28, d: 0.3 + starRand() }));
+function space(t) {
+  const bg = g.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, '#070b16'); bg.addColorStop(0.55, '#05070b'); bg.addColorStop(1, '#0a0714');
+  g.fillStyle = bg; g.fillRect(0, 0, W, H);
+  for (const [x, y, r, c] of [[380 + 40 * Math.sin(t / 9), 240, 620, 'rgba(51,140,237,0.10)'], [1560, 820 + 30 * Math.cos(t / 11), 560, 'rgba(152,135,239,0.09)']]) {
+    const n = g.createRadialGradient(x, y, 0, x, y, r); n.addColorStop(0, c); n.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = n; g.fillRect(0, 0, W, H);
+  }
+  for (const s of STARS) {
+    const x = (s.x - t * 6 * s.d + W * 10) % W;
+    g.globalAlpha = 0.35 + 0.55 * (0.5 + 0.5 * Math.sin(t * 1.7 * s.d + s.p));
+    g.fillStyle = '#dfe8ff'; g.beginPath(); g.arc(x, s.y, s.r, 0, 6.2832); g.fill();
+  }
+  g.globalAlpha = 1;
+}
+function earth(x, y, r, t) {
+  const halo = g.createRadialGradient(x, y, r * 0.9, x, y, r * 1.35);
+  halo.addColorStop(0, 'rgba(80,160,255,0.45)'); halo.addColorStop(1, 'rgba(80,160,255,0)');
+  g.fillStyle = halo; g.beginPath(); g.arc(x, y, r * 1.35, 0, 6.2832); g.fill();
+  const body = g.createRadialGradient(x - r * 0.35, y - r * 0.4, r * 0.1, x, y, r);
+  body.addColorStop(0, '#5fb0ff'); body.addColorStop(0.55, '#1b64be'); body.addColorStop(1, '#071a3a');
+  g.fillStyle = body; g.beginPath(); g.arc(x, y, r, 0, 6.2832); g.fill();
+  g.save(); g.beginPath(); g.arc(x, y, r, 0, 6.2832); g.clip();
+  const land = rng(21);
+  for (let i = 0; i < 9; i++) {  // drifting continents
+    const a = land() * 6.28 + t * 0.05, d = land() * r * 0.8, rr = r * (0.16 + land() * 0.22);
+    g.fillStyle = 'rgba(0,184,148,0.33)';
+    g.beginPath(); g.ellipse(x + Math.cos(a) * d, y + Math.sin(a) * d * 0.7, rr, rr * 0.6, a, 0, 6.2832); g.fill();
+  }
+  g.restore();
+}
+function ring(x, y, r, color, dash, width = 2, alpha = 1) {
+  g.save(); g.globalAlpha *= alpha; g.strokeStyle = color; g.lineWidth = width; g.setLineDash(dash || []);
+  g.beginPath(); g.arc(x, y, r, 0, 6.2832); g.stroke(); g.restore();
+}
+function text(s, x, y, size, color = INK, weight = 600, align = 'left', alpha = 1) {
+  g.save(); g.globalAlpha *= clamp(alpha); g.font = `${weight} ${size}px ${FONT}`; g.fillStyle = color; g.textAlign = align; g.textBaseline = 'alphabetic';
+  g.fillText(s, x, y); g.restore();
+}
+function rise(s, x, y, size, t, t0, color = INK, weight = 600, align = 'left') {  // fade up into place
+  const k = out3(span(t, t0, t0 + 0.6)); if (k <= 0) return;
+  text(s, x, y + (1 - k) * 26, size, color, weight, align, k);
+}
+function sat(x, y, s = 1, color = BLUE) {
+  g.save(); g.translate(x, y); g.fillStyle = '#dfe8ff'; g.fillRect(-5 * s, -5 * s, 10 * s, 10 * s);
+  g.fillStyle = color; g.fillRect(-19 * s, -3.5 * s, 12 * s, 7 * s); g.fillRect(7 * s, -3.5 * s, 12 * s, 7 * s); g.restore();
+}
+function boom(x, y, k, color = RED) {
+  if (k <= 0 || k >= 1) return;
+  g.save(); g.globalAlpha *= 1 - k; g.strokeStyle = color; g.lineWidth = 5 * (1 - k) + 1;
+  g.beginPath(); g.arc(x, y, 8 + 70 * out3(k), 0, 6.2832); g.stroke();
+  const r = rng(Math.round(x * 13 + y));
+  for (let i = 0; i < 14; i++) { const a = r() * 6.28, d = (20 + r() * 80) * out3(k); g.fillStyle = color; g.fillRect(x + Math.cos(a) * d, y + Math.sin(a) * d, 4, 4); }
+  g.restore();
+}
+function kicker(label, t) { rise(label.toUpperCase(), 120, 130, 30, t, 0.15, DIM, 600); }
+
+// ---------- scene 1: title ----------
+function sceneTitle(t) {
+  const ey = lerp(1720, 1500, out3(span(t, 0, 3)));
+  earth(W / 2, ey, 820, t);
+  ring(W / 2, ey, 900, BLUE, [4, 14], 2, 0.5); ring(W / 2, ey, 1010, TEAL, [2, 18], 2, 0.4);
+  const a = -1.9 + t * 0.16; sat(W / 2 + Math.cos(a) * 900, ey + Math.sin(a) * 900, 1.6);
+  const b = -1.15 - t * 0.1; sat(W / 2 + Math.cos(b) * 1010, ey + Math.sin(b) * 1010, 1.4, TEAL);
+  // a rocket climbing off the limb
+  const k = span(t, 1.2, 5.5);
+  if (k > 0) {
+    g.save(); g.strokeStyle = 'rgba(251,179,21,0.9)'; g.lineWidth = 4; g.beginPath();
+    for (let i = 0; i <= 60; i++) { const u = (i / 60) * k, x = 640 + u * 520, y = 760 - 520 * Math.sin(u * 1.45); i ? g.lineTo(x, y) : g.moveTo(x, y); }
+    g.stroke(); const x = 640 + k * 520, y = 760 - 520 * Math.sin(k * 1.45);
+    g.fillStyle = '#fff'; g.beginPath(); g.arc(x, y, 7, 0, 6.2832); g.fill(); g.restore();
+  }
+  rise('Kevin Swarm', W / 2, 330, 150, t, 0.5, INK, 700, 'center');
+  rise('A space company run by a team of AI agents', W / 2, 420, 46, t, 1.2, DIM, 500, 'center');
+  rise('Systems of Intelligence hackathon  ·  Space Race  ·  12 December 2026', W / 2, 490, 28, t, 1.9, DIM, 500, 'center');
+}
+
+// ---------- scene 2: the story ----------
+function sceneStory(t) {
+  kicker('The story', t);
+  rise('We lost early, then learned to measure first', 120, 215, 64, t, 0.3);
+  const ex = 470, ey = 640, r = 150, leo = 250;
+  earth(ex, ey, r, t);
+  const danger = ease(span(t, 1.2, 3.6));
+  ring(ex, ey, leo, danger > 0.5 ? RED : BLUE, [6, 10], 2, 0.7);
+  const d = rng(99);
+  for (let i = 0; i < 90; i++) {  // debris thickens and turns red
+    const a0 = d() * 6.28, sp = 0.5 + d() * 0.7, off = (d() - 0.5) * 34, show = d();
+    if (show > 0.15 + danger * 0.85) continue;
+    const a = a0 + t * sp;
+    g.fillStyle = `rgba(235,98,99,${0.35 + 0.6 * danger})`; g.fillRect(ex + Math.cos(a) * (leo + off), ey + Math.sin(a) * (leo + off), 4, 4);
+  }
+  const hits = [3.0, 3.7, 4.4, 5.0];
+  hits.forEach((ht, i) => {
+    const a = i * 1.57 + 0.4 + t * 0.35, x = ex + Math.cos(a) * leo, y = ey + Math.sin(a) * leo;
+    if (t < ht) sat(x, y, 1.3, i < 2 ? BLUE : GOLD);
+    const ah = i * 1.57 + 0.4 + ht * 0.35; boom(ex + Math.cos(ah) * leo, ey + Math.sin(ah) * leo, span(t, ht, ht + 0.9));
+  });
+  rise('2 stations and 2 rockets lost to debris', ex, ey + leo + 90, 30, t, 3.2, RED, 600, 'center');
+  // NEV chart
+  const cx = 1010, cy = 380, cw = 760, ch = 380;
+  const k = span(t, 2.2, 6.0);
+  g.save(); g.globalAlpha = ease(span(t, 1.6, 2.2));
+  g.strokeStyle = 'rgba(255,255,255,0.14)'; g.lineWidth = 1; g.strokeRect(cx, cy, cw, ch);
+  const yb = cy + ch * 0.22; g.setLineDash([10, 10]); g.strokeStyle = DIM; g.beginPath(); g.moveTo(cx, yb); g.lineTo(cx + cw, yb); g.stroke(); g.setLineDash([]);
+  text('teams that never launched: $4.16M', cx + cw - 12, yb - 14, 24, DIM, 500, 'right');
+  text('our net economic value', cx + 12, cy + 36, 24, DIM, 500);
+  const pts = [[0, 0.22], [0.12, 0.16], [0.25, 0.20], [0.36, 0.42], [0.5, 0.50], [0.7, 0.56], [1, 0.60]];
+  g.strokeStyle = BLUE; g.lineWidth = 5; g.lineJoin = 'round'; g.beginPath();
+  let lx = cx, ly = yb;
+  for (let i = 0; i <= 100; i++) {
+    const u = (i / 100) * k; let j = 0; while (j < pts.length - 2 && pts[j + 1][0] < u) j++;
+    const f = (u - pts[j][0]) / (pts[j + 1][0] - pts[j][0]);
+    lx = cx + u * cw; ly = cy + ch * lerp(pts[j][1], pts[j + 1][1], clamp(f)); i ? g.lineTo(lx, ly) : g.moveTo(lx, ly);
+  }
+  g.stroke(); g.fillStyle = '#fff'; g.beginPath(); g.arc(lx, ly, 8, 0, 6.2832); g.fill();
+  if (k >= 1) text('$3.0M', lx - 14, ly + 44, 34, INK, 700, 'right', span(t, 6.0, 6.4));
+  g.restore();
+  rise('New rule: free data only.', cx, cy + ch + 80, 40, t, 6.2, INK, 600);
+  rise('A play must beat holding cash.', cx, cy + ch + 136, 40, t, 6.7, TEAL, 600);
+}
+
+// ---------- scene 3: architecture ----------
+function box(x, y, w, h, title, sub, color, k) {
+  if (k <= 0) return;
+  g.save(); g.globalAlpha *= k; g.translate(0, (1 - k) * 20);
+  g.fillStyle = 'rgba(16,22,36,0.92)'; g.strokeStyle = color; g.lineWidth = 3;
+  g.beginPath(); g.roundRect(x, y, w, h, 18); g.fill(); g.stroke();
+  text(title, x + w / 2, y + h / 2 + (sub ? -4 : 12), 34, INK, 650, 'center');
+  if (sub) text(sub, x + w / 2, y + h / 2 + 34, 22, DIM, 500, 'center');
+  g.restore();
+}
+function flow(x1, y1, x2, y2, t, t0, color, n = 3) {
+  const k = ease(span(t, t0, t0 + 0.5)); if (k <= 0) return;
+  g.save(); g.globalAlpha *= 0.55 * k; g.strokeStyle = color; g.lineWidth = 2; g.beginPath(); g.moveTo(x1, y1); g.lineTo(lerp(x1, x2, k), lerp(y1, y2, k)); g.stroke(); g.restore();
+  for (let i = 0; i < n; i++) {
+    const u = ((t - t0) * 0.55 + i / n) % 1; if (t < t0 + 0.5) continue;
+    g.fillStyle = color; g.beginPath(); g.arc(lerp(x1, x2, u), lerp(y1, y2, u), 6, 0, 6.2832); g.fill();
+  }
+}
+function sceneArch(t) {
+  kicker('Architecture', t);
+  rise('One container, three services, one database', 120, 215, 64, t, 0.3);
+  const y1 = 330, y2 = 560, y3 = 790, bw = 330, bh = 130;
+  const X = [140, 560, 980, 1400];
+  const a = s => out3(span(t, s, s + 0.5));
+  flow(X[0] + bw, y2 + 65, X[1], y2 + 65, t, 1.4, BLUE);
+  flow(X[1] + bw, y2 + 65, X[2], y2 + 65, t, 2.1, BLUE);
+  flow(X[2] + bw / 2, y2, X[2] + bw / 2, y1 + bh, t, 3.0, GOLD, 2);
+  flow(X[2] + bw, y1 + 65, X[3], y1 + 65, t, 3.7, GOLD, 2);
+  flow(X[3] + bw / 2, y1 + bh, X[3] + bw / 2, y2, t, 4.4, GOLD, 2);
+  flow(X[2] + bw, y2 + 65, X[3], y2 + 65, t, 4.4, BLUE, 2);
+  flow(X[3] + bw / 2, y2 + bh, X[3] + bw / 2, y3, t, 5.2, TEAL, 2);
+  flow(X[3], y3 + 65, X[0] + bw, y3 + 65, t, 5.9, TEAL, 5);
+  flow(X[0] + bw / 2, y3, X[0] + bw / 2, y2 + bh, t, 6.4, TEAL, 2);
+  flow(X[2] + bw / 2, y2 + bh, X[2] + bw / 2, y3 - 0, t, 6.4, DIM, 0);
+  box(X[0], y2, bw, bh, 'Game stream', 'free, every tick', BLUE, a(0.8));
+  box(X[1], y2, bw, bh, 'Recorder', 'saves every packet', BLUE, a(1.4));
+  box(X[2], y2, bw, bh, 'SQLite', 'one shared database', BLUE, a(2.1));
+  box(X[2], y1, bw, bh, 'Strategist', 'Claude proposes', GOLD, a(3.0));
+  box(X[3], y1, bw, bh, 'Governor', 'people approve spend', GOLD, a(3.7));
+  box(X[3], y2, bw, bh, 'Control loop', 'checks, sends, matches', BLUE, a(4.4));
+  box(X[3], y3, bw, bh, 'Actions', 'idempotent, receipted', TEAL, a(5.2));
+  box(X[0], y3, bw, bh, 'Space Race', 'the live simulation', TEAL, a(5.9));
+  box(X[1] + 210, y3, bw + 0, bh, 'Status page', 'NEV, cash, decisions', DIM, a(6.6));
+}
+
+// ---------- scene 4: how we build ----------
+function sceneBuild(t) {
+  kicker('How we build', t);
+  rise('Simulate, review, then fly', 120, 215, 64, t, 0.3);
+  const items = [['Simulate', 'onboard code swept in local simulators', BLUE], ['Review', 'an Evaluator agent checks every change', GOLD], ['Fly', 'paid runs only after both pass', TEAL]];
+  items.forEach(([name, sub, color], i) => {
+    const x = 400 + i * 560, y = 600, t0 = 0.9 + i * 1.3, k = out3(span(t, t0, t0 + 0.5)); if (k <= 0) return;
+    const fill = ease(span(t, t0 + 0.2, t0 + 1.3));
+    g.save(); g.globalAlpha *= k;
+    ring(x, y, 130, 'rgba(255,255,255,0.12)', null, 14);
+    g.strokeStyle = color; g.lineWidth = 14; g.lineCap = 'round'; g.beginPath(); g.arc(x, y, 130, -1.5708, -1.5708 + 6.2832 * fill); g.stroke();
+    if (fill >= 1) { g.strokeStyle = INK; g.lineWidth = 12; g.beginPath(); g.moveTo(x - 46, y + 4); g.lineTo(x - 12, y + 38); g.lineTo(x + 50, y - 34); g.stroke(); }
+    else text(Math.round(fill * 100) + '%', x, y + 18, 52, INK, 650, 'center');
+    text(name, x, y + 220, 46, INK, 650, 'center'); text(sub, x, y + 268, 25, DIM, 500, 'center');
+    if (i < 2) { const kk = ease(span(t, t0 + 1.2, t0 + 1.6)); g.globalAlpha *= kk; g.strokeStyle = DIM; g.lineWidth = 4; g.beginPath(); g.moveTo(x + 190, y); g.lineTo(x + 350, y); g.lineTo(x + 330, y - 16); g.moveTo(x + 350, y); g.lineTo(x + 330, y + 16); g.stroke(); }
+    g.restore();
+  });
+}
+
+// ---------- scene 5: strategy ----------
+function sceneStrategy(t) {
+  kicker('Strategy', t);
+  rise('Follow the data to a safe orbit', 120, 215, 64, t, 0.3);
+  const ex = 560, ey = 660, r = 95, leo = 165, geo = 360;
+  ring(ex, ey, geo, TEAL, [4, 12], 2, ease(span(t, 0.8, 1.4)) * 0.9);
+  earth(ex, ey, r, t);
+  ring(ex, ey, leo, RED, [5, 9], 2, 0.8);
+  const d = rng(5);
+  for (let i = 0; i < 70; i++) { const a = d() * 6.28 + t * (0.5 + d() * 0.8), off = (d() - 0.5) * 30; g.fillStyle = 'rgba(235,98,99,0.85)'; g.fillRect(ex + Math.cos(a) * (leo + off), ey + Math.sin(a) * (leo + off), 4, 4); }
+  text('GEO', ex + geo * 0.72, ey - geo * 0.72 - 12, 26, TEAL, 600, 'left', span(t, 1.0, 1.5));
+  text('low orbit: debris', ex - leo - 20, ey + leo + 40, 24, RED, 600, 'right', span(t, 1.0, 1.5));
+  const P = (rad, ang) => [ex + Math.cos(ang) * rad, ey + Math.sin(ang) * rad];
+  function attempt(t0, ang, ok) {
+    const k = span(t, t0, t0 + 1.2); if (k <= 0) return;
+    const reach = ok ? geo : leo + 70 * Math.sin(Math.min(1, span(t, t0 + 1.2, t0 + 2.0)) * 3.14);
+    const rad = t < t0 + 1.2 ? lerp(r, leo, out3(k)) : (ok ? lerp(leo, geo, ease(span(t, t0 + 1.2, t0 + 2.6))) : reach);
+    const a = ang + (t - t0) * (ok ? 0.55 : 0.4), [x, y] = P(rad, a);
+    g.strokeStyle = ok ? TEAL : GOLD; g.lineWidth = 3; g.globalAlpha = 0.9; g.beginPath();
+    for (let i = 0; i <= 50; i++) {
+      const tt = lerp(t0, t, i / 50), kk = span(tt, t0, t0 + 1.2);
+      const rr = tt < t0 + 1.2 ? lerp(r, leo, out3(kk)) : (ok ? lerp(leo, geo, ease(span(tt, t0 + 1.2, t0 + 2.6))) : leo + 70 * Math.sin(Math.min(1, span(tt, t0 + 1.2, t0 + 2.0)) * 3.14));
+      const [px, py] = P(rr, ang + (tt - t0) * (ok ? 0.55 : 0.4)); i ? g.lineTo(px, py) : g.moveTo(px, py);
+    }
+    if (ok || t < t0 + 2.0) g.stroke(); g.globalAlpha = 1;
+    if (!ok) { if (t < t0 + 2.0) { g.fillStyle = '#fff'; g.beginPath(); g.arc(x, y, 6, 0, 6.2832); g.fill(); } const [bx, by] = P(leo, ang + 2.0 * 0.4); boom(bx, by, span(t, t0 + 2.0, t0 + 2.9)); }
+    else if (t < t0 + 2.6) { g.fillStyle = '#fff'; g.beginPath(); g.arc(x, y, 7, 0, 6.2832); g.fill(); }
+  }
+  attempt(1.8, -2.4, false); attempt(3.9, -0.6, false); attempt(6.0, 1.9, true);
+  const dep = span(t, 8.6, 9.6);
+  if (dep > 0) for (let i = 0; i < 2; i++) { const [x, y] = P(geo, 1.9 + 2.6 * 0.55 + (t - 8.6) * 0.12 + (i ? 0.16 : -0.16) * dep); sat(x, y, 1.3, TEAL);
+    g.save(); g.globalAlpha = 0.35 + 0.25 * Math.sin(t * 6 + i); g.strokeStyle = GOLD; g.lineWidth = 3; g.beginPath(); g.moveTo(x, y); const [qx, qy] = P(r, Math.atan2(y - ey, x - ex)); g.lineTo(qx, qy); g.stroke(); g.restore(); }
+  const tx = 1080; let ty = 400;
+  [[1.0, 'Compute was flooded, so we chose beamed power', INK], [1.9, 'Attempt 1: stranded in low orbit', GOLD], [4.0, 'Attempt 2: destroyed by debris', RED],
+   [6.1, 'Attempt 3: launch the stage empty,', TEAL], [6.5, 'collect the satellites in orbit, reach GEO', TEAL], [8.8, 'Two power satellites online', INK]]
+    .forEach(([t0, s, c]) => { rise(s, tx, ty, 32, t, t0, c, 600); ty += 72; });
+}
+
+// ---------- scene 6: now and next ----------
+function sceneNow(t) {
+  kicker('Now and next', t);
+  rise('A power fleet at GEO, and the open sectors ahead', 120, 215, 64, t, 0.3);
+  const ex = 560, ey = 670, r = 100, geo = 330;
+  ring(ex, ey, geo, TEAL, [4, 12], 2, 0.9);
+  for (let i = 0; i < 8; i++) {
+    const k = out3(span(t, 0.8 + i * 0.25, 1.3 + i * 0.25)); if (k <= 0) continue;
+    const a = i * 0.785 + t * 0.13, x = ex + Math.cos(a) * geo, y = ey + Math.sin(a) * geo;
+    g.save(); g.globalAlpha = k * (0.3 + 0.3 * Math.sin(t * 5 + i * 1.3)); g.strokeStyle = GOLD; g.lineWidth = 3;
+    g.beginPath(); g.moveTo(x, y); g.lineTo(ex + Math.cos(a) * r, ey + Math.sin(a) * r); g.stroke(); g.restore();
+    g.save(); g.globalAlpha = k; sat(x, y, 1.25, i === 7 ? GOLD : TEAL); g.restore();
+  }
+  earth(ex, ey, r, t);
+  const tx = 1080, rev = 3.0 * ease(span(t, 1.2, 4.6));
+  rise('beamed power revenue so far', tx, 400, 30, t, 1.0, DIM, 500);
+  text('$' + rev.toFixed(2) + 'M', tx, 510, 120, INK, 700, 'left', span(t, 1.0, 1.5));
+  rise('7 power satellites and a shipyard at GEO', tx, 590, 34, t, 2.4, TEAL, 600);
+  // the Moon and what comes next
+  const mk = out3(span(t, 4.6, 5.6));
+  if (mk > 0) {
+    const mx = 1640, my = 830; g.save(); g.globalAlpha = mk;
+    const m = g.createRadialGradient(mx - 20, my - 24, 6, mx, my, 70); m.addColorStop(0, '#f1f3f6'); m.addColorStop(1, '#6f7786');
+    g.fillStyle = m; g.beginPath(); g.arc(mx, my, 70, 0, 6.2832); g.fill();
+    g.fillStyle = 'rgba(60,66,78,0.5)'; [[-22, -10, 14], [18, 16, 10], [8, -30, 7]].forEach(([dx, dy, rr]) => { g.beginPath(); g.arc(mx + dx, my + dy, rr, 0, 6.2832); g.fill(); });
+    g.setLineDash([4, 12]); g.strokeStyle = DIM; g.lineWidth = 2; g.beginPath(); g.moveTo(ex + 240, ey + 230); g.quadraticCurveTo(1150, 1040, mx - 80, my + 20); g.stroke(); g.restore();
+  }
+  rise('Next: lunar ore', tx, 700, 40, t, 5.0, INK, 650);
+  rise('rare metals and zero-g goods still have zero world supply', tx, 752, 28, t, 5.5, DIM, 500);
+  rise('Kevin Swarm', W / 2, 1010, 30, t, 6.6, DIM, 600, 'center');
+}
+
+const SCENES = [[0, 6, sceneTitle], [6, 14, sceneStory], [14, 22.5, sceneArch], [22.5, 28.5, sceneBuild], [28.5, 39.5, sceneStrategy], [39.5, DURATION, sceneNow]];
+window.DURATION = DURATION;
+window.renderAt = function (T) {
+  T = clamp(T, 0, DURATION - 1e-6);
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.setLineDash([]);
+  space(T);
+  for (const [a, b, fn] of SCENES) {
+    if (T < a || T >= b) continue;
+    const fade = Math.min(ease((T - a) / 0.45), ease((b - T) / 0.45), 1);
+    g.save(); g.globalAlpha = fade; fn(T - a); g.restore();
+  }
+  g.globalAlpha = 1; g.fillStyle = 'rgba(255,255,255,0.08)'; g.fillRect(0, H - 8, W, 8);
+  g.fillStyle = BLUE; g.fillRect(0, H - 8, W * T / DURATION, 8);
+};
+// Played live in a browser it loops; add ?still to draw one frame and wait for renderAt().
+if (!location.search.includes('still')) {
+  const t0 = performance.now();
+  (function loop(now) { window.renderAt(((now - t0) / 1000) % DURATION); requestAnimationFrame(loop); })(t0);
+} else window.renderAt(0);
+</script>
+</body>
+</html>
