@@ -38,6 +38,9 @@ Risk gate, checked before a mission is STARTED (never mid-mission); it fails clo
   GEO_CAMPAIGN_REPAY_WHEN_DONE     1          once no further mission can pay back (payback gate, or past
                                               LAST_START_TICK), repay credit from cash above the reserve
   GEO_CAMPAIGN_REPAY_MIN_USD       100000     smallest repayment posted (or the whole remaining debt)
+  GEO_CAMPAIGN_REPAIR_BELOW        0.9        between missions, repair_assembly every craft at the destination whose
+                                              health is below this (needs a shipyard and parts there; 0 = off)
+  GEO_CAMPAIGN_REPAIR_EVERY_TICKS  60         ticks between repair sweeps
   GEO_CAMPAIGN_CANDIDATES_JSON     the 14 [mode, tof_hours] pairs that worked on 2026-12-12
   GEO_CAMPAIGN_STATE_PATH          /data/geo_campaign_state.json
 
@@ -131,6 +134,8 @@ class Config:
     score_tick: int = 7926
     repay_when_done: bool = False     # from_env turns it on
     repay_min_usd: float = 100_000.0
+    repair_below: float = 0.0         # from_env turns it on
+    repair_every_ticks: int = 60
     candidates: tuple = DEFAULT_CANDIDATES
     state_path: str = "/data/geo_campaign_state.json"
     loop_s: float = 1.0
@@ -179,6 +184,8 @@ class Config:
             score_tick=get("SCORE_TICK", cls.score_tick, int),
             repay_when_done=get("REPAY_WHEN_DONE", "1") == "1",
             repay_min_usd=get("REPAY_MIN_USD", cls.repay_min_usd, float),
+            repair_below=get("REPAIR_BELOW", 0.9, float),
+            repair_every_ticks=get("REPAIR_EVERY_TICKS", cls.repair_every_ticks, int),
             candidates=cands,
             state_path=get("STATE_PATH", cls.state_path),
         )
@@ -422,9 +429,50 @@ def _apply_repay(s, m, p, results, tick, cfg):
     _bump(m, "repay")
 
 
+REPAIR_BATCH = 14
+REPAIR_RETRY_TICKS = 300  # a refused repair (no avionics, say) is not retried every sweep
+
+
+def _maintain(s, m, snap, cfg, tick):
+    """Between missions: repair worn craft at the destination. Free with a shipyard and parts there."""
+    if cfg.repair_below <= 0 or m.get("started"):
+        return None
+    if tick - int(s.get("last_repair_tick", -10**9)) < cfg.repair_every_ticks:
+        return None
+    tel = _fresh_telemetry(snap, tick - TELEMETRY_FRESH_TICKS)
+    if tel is None:
+        return Decision("telemetry", "fleet health for repairs")
+    s["last_repair_tick"] = tick
+    skip = s.setdefault("repair_skip", {})
+    worn = []
+    for ident, a in _items(tel.get("assemblies")):
+        h = a.get("health")
+        if a.get("node_id") != cfg.destination or a.get("in_transit") or not isinstance(h, (int, float)):
+            continue
+        if h < cfg.repair_below and tick - int(skip.get(ident, -10**9)) >= REPAIR_RETRY_TICKS:
+            worn.append((h, ident))
+    if not worn:
+        return None
+    return _post(m, "repair", [{"kind": "repair_assembly", "assembly_id": ident}
+                               for _, ident in sorted(worn)[:REPAIR_BATCH]])
+
+
+def _apply_repair(s, m, p, results, tick, cfg):
+    refused = {}
+    for a, r in zip(p["actions"], results):
+        if not r.get("ok"):
+            s.setdefault("repair_skip", {})[a["assembly_id"]] = tick
+            refused[a["assembly_id"]] = str(r.get("summary"))[:160]
+    _emit(s, "repair", mission=m["no"], tick=tick, repaired=len(p["actions"]) - len(refused), refused=refused)
+    _bump(m, "repair")
+
+
 def _plan_planned(s, m, snap, cfg, tick):
     if s.get("halted"):
         return _idle(f"halted: {s['halted']}")
+    d = _maintain(s, m, snap, cfg, tick)
+    if d is not None:
+        return d
     if tick > cfg.last_start_tick:
         return _repay(m, snap, cfg) or _idle("past last start tick; mission not started")
     started = sum(1 for x in s["missions"] if x.get("started"))
@@ -832,7 +880,8 @@ def _apply_finalize(s, m, p, results, tick, cfg):
 
 _APPLY = {"credit": _apply_credit, "build": _apply_build, "fuel": _apply_fuel, "bind": _apply_bind,
           "topup": _apply_topup, "launch": _apply_launch, "probe": _apply_probe, "deploy": _apply_deploy,
-          "finalize": _apply_finalize, "repay": lambda *a: _apply_repay(*a)}
+          "finalize": _apply_finalize, "repay": lambda *a: _apply_repay(*a),
+          "repair": lambda *a: _apply_repair(*a)}
 
 
 def recover(state: dict, telemetry: dict, tick: int, cfg: Config) -> dict:
@@ -865,7 +914,7 @@ def recover(state: dict, telemetry: dict, tick: int, cfg: Config) -> dict:
         m["warnings"].append(f"{step} outcome unknown; relying on launch shortfall messages")
         if m["phase"] == "BUILT":
             _phase(s, m, "FUELED", tick, recovered=True, unverified=True)
-    elif step in ("bind", "finalize", "repay"):
+    elif step in ("bind", "finalize", "repay", "repair"):
         _bump(m, step)  # free (repay: the next one is sized from the live debt): retried under the next key
     elif step == "launch":
         if rocket is None:
