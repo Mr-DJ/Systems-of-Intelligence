@@ -6,6 +6,7 @@ Formulas are from /docs/physics sections 5-6 and /docs/actions. Where the docs a
 marked ASSUMPTION so it can be checked against live receipts.
 
     python -m ground_segment.market            # money-plan report on fresh public data
+    python -m ground_segment.market plan-a     # Plan A vs Lifter-4 vs hold, in NEV (issue #54)
 """
 from __future__ import annotations
 
@@ -387,6 +388,110 @@ def nev(cash: float, escrow: float = 0.0, active_offearth: float = 0.0, wrecks: 
             + hub_stockpiles - credit_debt)
 
 
+# --------------------------------------------------------------------------- one launch decision in NEV
+FINALS_TICK = 7_926        # ASSUMPTION: finals judged ~4:30 PM PST (team estimate, issue #54); match ends 10,080
+SALVAGE_FACTOR = 0.8       # catalog .economy.company.salvage_value_factor; matches our NEV row (kit 140,600)
+INSURANCE_PREMIUM, INSURANCE_PAYOUT = 0.08, 0.45   # build_assembly `insured?` (doc_actions); catalog economy
+# ASSUMPTION: per-tick loss hazard at a node whose collision_risk_pct reads 100. World compute supply fell
+# 270 -> 63 PFLOP over ticks 1409-2074 (STRATEGY_REPORT s1) while nearly all of it sat at 100%-risk LEO/SSO
+# nodes; read as losses only, that is ln(270/63)/665 = 0.00219/tick (mean life ~457 ticks). It is an upper
+# bound if some of that drop was rivals switching off or repacking.
+HAZARD_AT_100PCT = math.log(270.0 / 63.0) / (2074 - 1409)
+
+
+def hazard_from_risk_pct(collision_risk_pct: float, at_100: float = HAZARD_AT_100PCT) -> float:
+    """ASSUMPTION: per-tick loss hazard proportional to the catalog's collision_risk_pct, with 100% = `at_100`.
+    (expected_ticks_alive's 100-tick-horizon reading gives far higher hazards for small percentages.)"""
+    return max(0.0, collision_risk_pct) / 100.0 * at_100
+
+
+def _expected_revenue(sector: str, output: float, now_tick: int, start: int, end: int, world_supply: float,
+                      cap_now: float, supply_slope: float, our_supply: float, base: float | None,
+                      hazard: float) -> float:
+    """Marginal revenue (ours after minus before, so our own price impact counts) from `start` to `end`,
+    each tick weighted by the chance the asset is still alive, exp(-hazard * (t - start))."""
+    others0 = max(0.0, world_supply - our_supply)
+    total = 0.0
+    for t in range(start, end):
+        others = max(0.0, others0 + supply_slope * (t - now_tick))
+        cap = q_cap(sector, t, cap_now, now_tick)
+        before = clearing_price(sector, others + our_supply, cap, base)
+        after = clearing_price(sector, others + our_supply + output, cap, base)
+        total += ((our_supply + output) * after - our_supply * before) * math.exp(-hazard * (t - start))
+    return total
+
+
+def launch_plan_case(*, now_tick: int, arrival_tick: int, vehicle_build_usd: float, propellant_usd: float,
+                     payload_build_usd: float, output_per_tick: float, world_supply: float, cap_now: float,
+                     base_price: float | None = None, sector: str = "orbital_compute", pass_share: float = 1.0,
+                     vehicle_owned: bool = False, payload_owned: bool = True, insured: bool = False,
+                     stand_runs_usd: float = 0.0, supply_slope: float = 0.0, our_supply: float = 0.0,
+                     hazard_dest: float = 0.0, hazard_stopover: float = 0.0, stopover_ticks: int = 0,
+                     p_success: float = 0.5, score_tick: int = FINALS_TICK,
+                     vehicle_nev_after_success_usd: float = 0.0, offearth_appraisal_usd: float | None = None,
+                     insurance_covers_debris: bool = False) -> dict:
+    """NEV case for one launch that carries a revenue payload to a node, against holding.
+
+    All `*_vs_hold` figures are NEV at the scoring tick minus NEV if we do nothing (hold keeps cash and counts
+    owned Earth-side hardware at 0.8 x build cost). Outcomes:
+      - launch or transfer fails (prob 1 - p_success): cash out is gone, owned hardware leaves NEV (its 0.8 x
+        is lost), the vehicle's insurance pays 45% of its build cost if insured;
+      - the stack is lost at the stopover (hazard_stopover per tick for stopover_ticks): as a failure, and the
+        payout counts only if `insurance_covers_debris` (the rules say "RUD payout"; debris loss is UNVERIFIED);
+      - success: the payload is active off-Earth at 1.10 x appraisal (ASSUMPTION: appraisal = build cost unless
+        `offearth_appraisal_usd` is given), survives the destination hazard with S = exp(-hazard_dest * T),
+        else is a wreck at 0.05 x; revenue to `score_tick` is weighted by survival and priced with our own
+        supply's impact. The vehicle is worth `vehicle_nev_after_success_usd` afterwards (ASSUMPTION: 0, stages
+        expended).
+    `pass_share` (share of ticks with a ground-dish pass) is applied to orbital_compute only.
+    Insurance must be bought at build time (`build_assembly insured`), so it cannot apply to an owned vehicle.
+    """
+    if insured and vehicle_owned:
+        raise ValueError("insurance is set at build time (build_assembly insured?); an owned vehicle has none")
+    new_hw = (0.0 if vehicle_owned else vehicle_build_usd) + (0.0 if payload_owned else payload_build_usd)
+    premium = INSURANCE_PREMIUM * vehicle_build_usd if insured else 0.0
+    payout = INSURANCE_PAYOUT * vehicle_build_usd if insured else 0.0
+    cash_out = new_hw + premium + propellant_usd + stand_runs_usd
+    held = SALVAGE_FACTOR * ((vehicle_build_usd if vehicle_owned else 0.0)
+                             + (payload_build_usd if payload_owned else 0.0))
+    hold = nev(0.0, fleets_kits_boosters_pads=held)
+    immediate = nev(-(new_hw + premium + stand_runs_usd),
+                    fleets_kits_boosters_pads=held + SALVAGE_FACTOR * new_hw) - hold
+    appraisal = payload_build_usd if offearth_appraisal_usd is None else offearth_appraisal_usd
+    out = output_per_tick * (pass_share if sector == "orbital_compute" else 1.0)
+    p_stop = math.exp(-hazard_stopover * max(0, stopover_ticks))
+    fail = nev(-cash_out + payout) - hold
+    stop_loss = nev(-cash_out + (payout if insurance_covers_debris else 0.0)) - hold
+
+    def outcome(score: int, arrive: int) -> dict:
+        alive_span = max(0, score - arrive)
+        surv = math.exp(-hazard_dest * alive_span)
+        rev = _expected_revenue(sector, out, now_tick, arrive, max(arrive, score), world_supply, cap_now,
+                                supply_slope, our_supply, base_price, hazard_dest)
+        success = nev(-cash_out + rev, active_offearth=appraisal * surv, wrecks=appraisal * (1.0 - surv),
+                      fleets_kits_boosters_pads=vehicle_nev_after_success_usd) - hold
+        a = p_stop * success + (1.0 - p_stop) * stop_loss          # value given the launch works
+        p_be = math.inf if a <= fail else max(0.0, -fail / (a - fail))
+        return {"revenue": rev, "survival_at_score": surv, "success": success,
+                "expected": p_success * a + (1.0 - p_success) * fail,
+                "breakeven_p": p_be if p_be <= 1.0 else math.inf}
+
+    fin, late = outcome(score_tick, arrival_tick), outcome(score_tick, arrival_tick + 1)
+    end = outcome(MATCH_TICKS, arrival_tick)
+    return {"cash_out_today_usd": cash_out, "premium_usd": premium, "insurance_payout_usd": payout,
+            "hold_hardware_nev_usd": hold, "immediate_nev_change_usd": immediate,
+            "output_sold_per_tick": out, "p_success": p_success, "p_survive_stopover": p_stop,
+            "score_tick": score_tick, "arrival_tick": arrival_tick,
+            "expected_revenue_if_arrived_usd": fin["revenue"], "payload_survival_at_score": fin["survival_at_score"],
+            "nev_vs_hold_success_usd": fin["success"], "nev_vs_hold_failure_usd": fail,
+            "nev_vs_hold_stopover_loss_usd": stop_loss, "expected_nev_change_usd": fin["expected"],
+            "breakeven_p_success": fin["breakeven_p"],
+            "delay_cost_per_tick_usd": fin["expected"] - late["expected"],
+            "match_end": {"score_tick": MATCH_TICKS, "expected_revenue_if_arrived_usd": end["revenue"],
+                          "nev_vs_hold_success_usd": end["success"], "expected_nev_change_usd": end["expected"],
+                          "breakeven_p_success": end["breakeven_p"]}}
+
+
 # --------------------------------------------------------------------------- report
 def sectors_of(macro: dict) -> dict:
     return macro.get("sectors") or macro["macro_economy"]["sectors"]
@@ -433,11 +538,131 @@ def money_plan(catalog: dict, macro: dict, our_supply: dict[str, float] | None =
     return out
 
 
-def _main(argv: list[str] | None = None) -> None:
+HEAVY3S_LOAD_T = {"lox": 867.3, "lch4": 142.7, "lh2": 60.0}    # issue #54: S1 650 t methalox, S2+S3 420 t hydrolox
+LIFTER4_COST_BASIS = 189_134.46     # our NEV row: fleet_value 151,307.56 = 0.8 x this (STRATEGY_REPORT s2)
+
+
+def _fmt_p(p: float) -> str:
+    return "never" if p == math.inf else f"{p:.2f}"
+
+
+def _plan_table(title: str, kw: dict, arrivals: list[int], ps: list[float], hold_nev: float) -> None:
+    print(f"\n{title}")
+    print(f"  {'arrive':>6} {'p':>4} | {'E[dNEV] finals':>14} {'NEV finals':>11} {'success':>10} {'failure':>10}"
+          f" {'p_be':>5} {'delay/tick':>10} | {'E[dNEV] 10080':>13} {'p_be':>5}")
+    for arr in arrivals:
+        for p in ps:
+            c = launch_plan_case(arrival_tick=arr, p_success=p, **kw)
+            e = c["match_end"]
+            print(f"  {arr:6d} {p:4.1f} | {c['expected_nev_change_usd']:>+14,.0f}"
+                  f" {hold_nev + c['expected_nev_change_usd']:>11,.0f} {c['nev_vs_hold_success_usd']:>+10,.0f}"
+                  f" {c['nev_vs_hold_failure_usd']:>+10,.0f} {_fmt_p(c['breakeven_p_success']):>5}"
+                  f" {c['delay_cost_per_tick_usd']:>10,.0f} | {e['expected_nev_change_usd']:>+13,.0f}"
+                  f" {_fmt_p(e['breakeven_p_success']):>5}")
+    c = launch_plan_case(arrival_tick=arrivals[0], p_success=ps[0], **kw)
+    print(f"  cash out today ${c['cash_out_today_usd']:,.0f} (insurance premium ${c['premium_usd']:,.0f});"
+          f" NEV change on building ${c['immediate_nev_change_usd']:+,.0f};"
+          f" sold {c['output_sold_per_tick']:.2f}/tick; stopover survival {c['p_survive_stopover']:.4f}")
+
+
+def _plan_a_main(argv: list[str]) -> None:
+    """`python -m ground_segment.market plan-a`: Plan A (Heavy-3S + owned compute kit to EML-4) vs the
+    Lifter-4 alternative (owned kit to sso_polar), against holding, on the live free catalog and macro."""
     import argparse
 
     import httpx
 
+    ap = argparse.ArgumentParser(prog="python -m ground_segment.market plan-a",
+                                 description="NEV case for Plan A vs Lifter-4 vs hold (free GETs only, $0).")
+    ap.add_argument("--base-url", default="https://space-race.durableintel.com")
+    ap.add_argument("--hold-nev", type=float, default=3_027_367.0,
+                    help="our NEV if we hold (ASSUMPTION: last known row, issue #54; we can't read state for free)")
+    ap.add_argument("--vehicle-cost", type=float, default=391_935.0, help="Heavy-3S build cost (bp-38505 receipt)")
+    ap.add_argument("--no-insurance", action="store_true")
+    ap.add_argument("--stand-flight-runs", type=int, default=2, help="ASSUMPTION: 2 flight stand runs before flying")
+    ap.add_argument("--stand-autonomy-runs", type=int, default=1, help="ASSUMPTION: 1 kessler_debris autonomy run")
+    ap.add_argument("--kit-cost", type=float, default=175_750.0)
+    ap.add_argument("--pflops", type=float, default=4.5)
+    ap.add_argument("--pass-share", type=float, default=0.656)
+    ap.add_argument("--supply-slope", type=float, default=0.0,
+                    help="rival compute supply growth per tick (ASSUMPTION: 0, flat at today's level)")
+    ap.add_argument("--stopover-ticks", type=int, default=2)
+    ap.add_argument("--dest-hazard", type=float, default=None, help="per tick at eml4_shipyard (default: from catalog)")
+    ap.add_argument("--sso-hazard", type=float, default=HAZARD_AT_100PCT, help="per tick at sso_polar")
+    ap.add_argument("--score-tick", type=int, default=FINALS_TICK)
+    a = ap.parse_args(argv)
+
+    cat = httpx.get(f"{a.base_url}/v1/catalog", timeout=30).json()
+    macro = httpx.get(f"{a.base_url}/v1/market/macro", timeout=30).json()
+    tick = int(cat["tick"])
+    s = sectors_of(macro)["orbital_compute"]
+    mids = hub_mid_prices(cat, "earth_andoya")
+    econ = (cat.get("economy") or {}).get("company") or {}
+    risk = node_collision_risk(cat)
+    stand = a.stand_flight_runs * float(econ.get("hitl_flight_fee_usd", 2000.0)) \
+        + a.stand_autonomy_runs * float(econ.get("hitl_autonomy_fee_usd", 750.0))
+    h_dest = hazard_from_risk_pct(risk.get("eml4_shipyard", 0.0)) if a.dest_hazard is None else a.dest_hazard
+    heavy_fill = load_fill_cost(mids, HEAVY3S_LOAD_T)
+    lifter_fill = load_fill_cost(mids, MK1_LOAD_T)
+    common = dict(now_tick=tick, payload_build_usd=a.kit_cost, payload_owned=True, output_per_tick=a.pflops,
+                  pass_share=a.pass_share, world_supply=s["tick_world_supply"], cap_now=s["demand_capacity"],
+                  base_price=s["base_price_usd"], supply_slope=a.supply_slope, score_tick=a.score_tick)
+    plan_a = dict(common, vehicle_build_usd=a.vehicle_cost, propellant_usd=heavy_fill, insured=not a.no_insurance,
+                  stand_runs_usd=stand, hazard_dest=h_dest, hazard_stopover=a.sso_hazard,
+                  stopover_ticks=a.stopover_ticks)
+    lifter = dict(common, vehicle_build_usd=LIFTER4_COST_BASIS, vehicle_owned=True, propellant_usd=lifter_fill,
+                  hazard_dest=a.sso_hazard)
+    print(f"live tick {tick}; orbital_compute world {s['tick_world_supply']:.1f} PFLOP / cap"
+          f" {s['demand_capacity']:.1f}, clears ${s['clearing_price_usd']:,.0f}; collision risk eml4_shipyard"
+          f" {risk.get('eml4_shipyard', 0.0):.2f}%, sso_polar {risk.get('sso_polar', 0.0):.0f}%")
+    print(f"HOLD baseline: NEV ${a.hold_nev:,.0f} at every tick (kit 0.8 x ${a.kit_cost:,.0f}, Lifter-4 0.8 x"
+          f" ${LIFTER4_COST_BASIS:,.0f}). Columns are NEV vs hold; 'NEV finals' = hold + E[dNEV].")
+    print(f"Propellant at earth_andoya hub mids, one spot order per commodity: Heavy-3S ${heavy_fill:,.0f},"
+          f" Lifter-4 full Mk-I load ${lifter_fill:,.0f}")
+    arrivals, ps = [3200, 3600, 4000, 4500], [0.3, 0.5, 0.7]
+    _plan_table(f"PLAN A: Heavy-3S (${a.vehicle_cost:,.0f}, insured={not a.no_insurance}) + owned kit ->"
+                f" sso_polar {a.stopover_ticks} ticks -> eml4_shipyard (hazard {h_dest:.2e}/tick), score tick"
+                f" {a.score_tick}", plan_a, arrivals, ps, a.hold_nev)
+    _plan_table(f"LIFTER-4: owned Mk-I + owned kit -> sso_polar (hazard {a.sso_hazard:.2e}/tick), no new vehicle",
+                lifter, arrivals, ps, a.hold_nev)
+
+    base = launch_plan_case(arrival_tick=3600, p_success=0.5, **plan_a)["expected_nev_change_usd"]
+    h100 = -math.log(1.0 - min(risk.get("eml4_shipyard", 0.0), 99.9) / 100.0) / RISK_HORIZON_TICKS
+    cases = [("eml4 hazard read as the % lost per 100 ticks", dict(hazard_dest=h100)),
+             ("eml4 risk back at 0.04% (tick 2075)", dict(hazard_dest=hazard_from_risk_pct(0.04))),
+             ("rival compute supply +0.1 PFLOP/tick", dict(supply_slope=0.1)),
+             ("rival compute supply +0.4/tick (t2074-2898 avg)", dict(supply_slope=0.4)),
+             ("rival compute supply +1.0 PFLOP/tick", dict(supply_slope=1.0)),
+             ("world compute supply back to 63 PFLOP", dict(world_supply=63.0)),
+             ("off-Earth appraisal = 0.8 x cost (kit 0.88x)", dict(offearth_appraisal_usd=0.8 * a.kit_cost)),
+             ("no insurance", dict(insured=False)),
+             ("stopover stack lost at 1%/tick", dict(hazard_stopover=0.01))]
+    print(f"\nPlan A sensitivity at arrival 3600, p 0.5 (base E[dNEV] ${base:+,.0f}):")
+    for name, over in cases:
+        c = launch_plan_case(arrival_tick=3600, p_success=0.5, **dict(plan_a, **over))
+        print(f"  {name:48s} E[dNEV] ${c['expected_nev_change_usd']:>+10,.0f}  p_be"
+              f" {_fmt_p(c['breakeven_p_success'])}")
+    print("\nASSUMPTIONS (not verified by the rules):"
+          f"\n  - finals scored at tick {FINALS_TICK} (team estimate); hold NEV stays ${a.hold_nev:,.0f}"
+          "\n  - p_success is an input, not an estimate; it covers ascent, second stage_sep, transfer and deploy"
+          f"\n  - hazard per tick = collision_risk_pct/100 x {HAZARD_AT_100PCT:.5f} (compute supply 270 -> 63 PFLOP,"
+          " ticks 1409-2074, read as losses at 100%-risk nodes)"
+          "\n  - insurance pays 45% of build cost on a launch RUD only; whether debris loss is covered is unverified"
+          "\n  - deployed kit appraised at 1.10 x build cost; a destroyed kit is a wreck at 0.05x; spent vehicles"
+          " are worth $0"
+          f"\n  - rival compute supply grows {a.supply_slope:+.2f} PFLOP/tick; demand capacity follows q_cap();"
+          " no pad/dish peering revenue")
+
+
+def _main(argv: list[str] | None = None) -> None:
+    import argparse
+    import sys
+
+    import httpx
+
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "plan-a":
+        return _plan_a_main(argv[1:])
     ap = argparse.ArgumentParser(description="Money-plan report on fresh public data (no token, $0).")
     ap.add_argument("--base-url", default="https://space-race.durableintel.com")
     ap.add_argument("--target", default="leo_equatorial", help="Earth shell for the spaceport ranking")

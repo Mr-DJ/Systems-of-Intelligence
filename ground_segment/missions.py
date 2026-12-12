@@ -33,11 +33,20 @@ Mission data (JSON):
               window is past the mission goes to HOLD. The launch then also waits for the "onward" approval, unless stopover_wait_ok is true
   deploy_kit, deploy_label, site_program                      unpack a kit at the final node, then bind autonomy
   cash_floor  minimum cash to keep                            default CASH_FLOOR
+  payload_t   tonnes carried, checked against the qualified envelope        optional
+  qualified   {"flight_id", "program_id", "max_payload_t"}    set by `qualify`; required to launch
+  launch_gate "waived" skips the qualification check only (loudly, with an alert)
+
+Launch commit criteria (`launch_no_go`): an approved launch on clear weather still goes only when a good
+ascent of this flight program is on record in `flight_logs`, the payload is inside what it flew, the
+vehicle is on the pad and healthy, and the telemetry is fresh. Otherwise nothing is sent and the reasons
+are written once to `decisions` as an alert.
 
 CLI (never sends anything itself; the armed daemon does):
   python -m ground_segment.missions add <mission_id> '<json>'
   python -m ground_segment.missions approve <mission_id> fuel|launch|onward
   python -m ground_segment.missions resume <mission_id>
+  python -m ground_segment.missions qualify <mission_id> <flight_id> <max_payload_t>
   python -m ground_segment.missions windows <mission_id> '[{"depart_tick": N, "tof_hours": H}, ...]'
   python -m ground_segment.missions list
 """
@@ -64,6 +73,8 @@ ACTIVE = ("PLANNED", "FUELED", "AWAITING_WEATHER", "LAUNCHED", "IN_TRANSIT", "AT
 GOOD_FLIGHT = ("success", "orbit_achieved")
 MIN_PERIAPSIS_M = 145_000  # PHYSICS_SPEC minimum stable periapsis
 PROPELLANTS = ("lox", "lch4", "lh2", "rp1", "xenon")
+# Assumption, not data: telemetry reports assembly health as a 0..1 fraction (0.99 in the ICD example).
+MIN_LAUNCH_HEALTH = 0.9
 
 
 @dataclass(frozen=True)
@@ -88,6 +99,14 @@ def _hold(m: Mission, reason: str) -> Mission:
 
 def _assembly(snapshot: dict, assembly_id: str) -> dict | None:
     return next((a for a in snapshot.get("assemblies", []) if a.get("assembly_id") == assembly_id), None)
+
+
+def _craft(snapshot: dict, d: dict) -> dict | None:
+    """The vehicle in telemetry. On the way to and at the stopover it may already carry the onward
+    leg's assembly id (whether the server renames it before or after the burn is not known)."""
+    asm = _assembly(snapshot, _craft_id(d))
+    other = (d.get("onward") or {}).get("assembly_id")
+    return asm or (_assembly(snapshot, other) if other and not d.get("onward_sent") else None)
 
 
 def _final_node(d: dict) -> str:
@@ -128,6 +147,54 @@ def window_missed(m: Mission, tick: int) -> bool:
     """True when a craft at the stopover has departure windows and all of them are past."""
     leg = m.data.get("onward") or {}
     return m.state == "AT_STOPOVER" and bool(_windows(leg)) and _next_window(leg, tick) is None
+
+
+def good_flight(outcome: str | None, periapsis_m: float | None) -> bool:
+    # The docs list no failure strings, so a stable orbit counts as success whatever the wording.
+    return (periapsis_m or 0) >= MIN_PERIAPSIS_M or outcome in GOOD_FLIGHT
+
+
+def qualifying_flight(outcome: str | None, periapsis_m: float | None) -> bool:
+    """The rule for a flight that may qualify a launch: a success AND a stable perigee (the rule #95 records)."""
+    return outcome in GOOD_FLIGHT and (periapsis_m or 0) >= MIN_PERIAPSIS_M
+
+
+def launch_no_go(m: Mission, snapshot: dict, evidence: dict) -> list[str]:
+    """Every reason this launch must not go now; an empty list is a go.
+    `evidence` is what the caller read from the DB: {"flight": the flight_logs row named by
+    `qualified.flight_id` as a dict, or None}. Stale telemetry is not checked here: the daemon makes no
+    decisions at all on an old pulse (daemon.STALE_AFTER_S).
+
+    What the qualification proves: a person named a recorded good ascent and said it flew this program.
+    The program match is NOT verified by the code until stand runs are recorded with their source hash (#95)."""
+    d, reasons = m.data, []
+    q = d.get("qualified") or {}
+    if d.get("launch_gate") != "waived":
+        flight = evidence.get("flight")
+        if not q.get("flight_id"):
+            reasons.append("not qualified: no recorded flight; run `missions qualify` or set launch_gate waived")
+        elif flight is None:
+            reasons.append(f"qualifying flight {q['flight_id']} is not in flight_logs")
+        else:
+            if flight.get("phase") != "ascent":
+                reasons.append(f"qualifying flight {q['flight_id']} was a {flight.get('phase')} flight, not an ascent")
+            if not qualifying_flight(flight.get("outcome"), flight.get("achieved_periapsis_m")):
+                reasons.append(f"qualifying flight {q['flight_id']} did not reach orbit: {flight.get('outcome')}")
+            if not d.get("program_id"):
+                reasons.append("the mission names no flight program (program_id), so nothing is qualified")
+            elif q.get("program_id") != d.get("program_id"):
+                reasons.append(f"flight program {d.get('program_id')} is not the qualified {q.get('program_id')}")
+        if d.get("payload_t") is not None and q.get("max_payload_t") is not None \
+                and float(d["payload_t"]) > float(q["max_payload_t"]):
+            reasons.append(f"payload {d['payload_t']} t is above the qualified {q['max_payload_t']} t")
+    vehicle = _assembly(snapshot, d["assembly_id"])
+    if vehicle is None:
+        reasons.append(f"vehicle {d['assembly_id']} is not in telemetry")
+    elif vehicle.get("in_transit"):
+        reasons.append(f"vehicle {d['assembly_id']} is in transit, not on the pad")
+    elif vehicle.get("health") is not None and vehicle["health"] < MIN_LAUNCH_HEALTH:
+        reasons.append(f"vehicle health {vehicle['health']} is below {MIN_LAUNCH_HEALTH}")
+    return reasons
 
 
 def _fuel_actions(d: dict) -> list[dict]:
@@ -237,7 +304,7 @@ def on_telemetry(m: Mission, snapshot: dict, flight_outcome: str | None = None) 
     if m.state == "FUELED":
         return replace(m, state="AWAITING_WEATHER")
     if m.state in ("LAUNCHED", "IN_TRANSIT"):
-        asm = _assembly(snapshot, _craft_id(d))
+        asm = _craft(snapshot, d)
         if asm and not asm.get("in_transit") and asm.get("node_id") == _target_node(d):
             if d.get("onward") and not d.get("onward_sent"):
                 return replace(m, state="AT_STOPOVER", data={**d, "stopover_tick": snapshot["tick"]})
@@ -249,7 +316,7 @@ def on_telemetry(m: Mission, snapshot: dict, flight_outcome: str | None = None) 
         if asm is None and snapshot["tick"] - (d.get("launched_tick") or snapshot["tick"]) > MISSING_ASSEMBLY_TICKS:
             return _hold(m, "assembly missing from telemetry after launch")
     if m.state == "AT_STOPOVER":
-        gone = _assembly(snapshot, d["assembly_id"]) is None
+        gone = _craft(snapshot, d) is None
         if gone and snapshot["tick"] - d.get("stopover_tick", snapshot["tick"]) > STOPOVER_MISSING_TICKS:
             return _hold(m, "assembly missing from telemetry at the stopover")
     if m.state == "ARRIVED" and not d.get("deploy_kit"):
@@ -322,6 +389,31 @@ def set_windows(conn: sqlite3.Connection, mission_id: str, windows: list[dict]) 
     return m
 
 
+def _flight_row(conn: sqlite3.Connection, flight_id: str | None) -> dict | None:
+    row = conn.execute("SELECT flight_id, phase, outcome, achieved_periapsis_m FROM flight_logs WHERE flight_id = ?",
+                       (flight_id,)).fetchone()
+    return dict(zip(("flight_id", "phase", "outcome", "achieved_periapsis_m"), row)) if row else None
+
+
+def qualify(conn: sqlite3.Connection, mission_id: str, flight_id: str, max_payload_t: float) -> Mission:
+    """Record a person's statement that this good ascent flew this mission's flight program.
+    The flight must be a recorded successful ascent; that it flew the same program is taken on trust (see #95)."""
+    m = load(conn, mission_id)
+    if m is None:
+        raise ValueError(f"no mission {mission_id!r}")
+    flight = _flight_row(conn, flight_id)
+    if flight is None:
+        raise ValueError(f"flight {flight_id!r} is not in flight_logs")
+    if not m.data.get("program_id"):
+        raise ValueError(f"mission {mission_id!r} names no program_id: there is nothing to qualify")
+    if flight["phase"] != "ascent" or not qualifying_flight(flight["outcome"], flight["achieved_periapsis_m"]):
+        raise ValueError(f"flight {flight_id!r} is not a good ascent: {flight['phase']} {flight['outcome']}")
+    q = {"flight_id": flight_id, "program_id": m.data.get("program_id"), "max_payload_t": float(max_payload_t)}
+    m = replace(m, data={**m.data, "qualified": q})
+    save(conn, m)
+    return m
+
+
 def resume(conn: sqlite3.Connection, mission_id: str) -> Mission:
     """Put a HOLD mission back where it stopped. The step's approval is cleared: a person approves it again."""
     m = load(conn, mission_id)
@@ -360,9 +452,32 @@ class MissionPolicy:
                 save(conn, held, snapshot["tick"])
                 self._warn_if_stuck_at_stopover(conn, moved, held, snapshot["tick"])
                 continue
+            if step and step.name == "launch":
+                step = self._launch_gate(conn, moved, snapshot) and step
             if step:
                 intents.append(Intent(moved.mission_id, step.name, step.actions))
         return intents
+
+    @staticmethod
+    def _launch_gate(conn: sqlite3.Connection, m: Mission, snapshot: dict) -> bool:
+        """True when the launch may go. Each new set of reasons (or a waiver) is alerted once."""
+        from .daemon import alert
+        from .dispatcher import stream_tick
+        evidence = {"flight": _flight_row(conn, (m.data.get("qualified") or {}).get("flight_id")),
+                    "stream_tick": stream_tick(conn)}
+        reasons = launch_no_go(m, snapshot, evidence)
+        if reasons:
+            if reasons != m.data.get("no_go_reported"):
+                alert(conn, snapshot["tick"], m.mission_id,
+                      f"launch of {m.mission_id} is NO-GO: " + "; ".join(reasons))
+                save(conn, replace(m, data={**m.data, "no_go_reported": reasons}), snapshot["tick"])
+            return False
+        if m.data.get("launch_gate") == "waived" and not m.data.get("waiver_reported"):
+            alert(conn, snapshot["tick"], m.mission_id,
+                  f"launch of {m.mission_id} goes with the qualification check waived (launch_gate): no recorded good flight "
+                  f"was checked for program {m.data.get('program_id')}")
+            save(conn, replace(m, data={**m.data, "waiver_reported": True}), snapshot["tick"])
+        return True
 
     def on_resolved(self, resolved: Resolved, conn: sqlite3.Connection) -> None:
         m = load(conn, resolved.mission)
@@ -411,7 +526,6 @@ class MissionPolicy:
                            (m.data["assembly_id"], m.data["launched_tick"])).fetchone()
         if row is None:
             return None
-        # The docs list no failure strings, so a stable orbit counts as success whatever the wording.
         return GOOD_FLIGHT[0] if (row[1] or 0) >= MIN_PERIAPSIS_M else row[0]
 
 
@@ -426,6 +540,8 @@ def main(argv: list[str]) -> int:
         m = approve(conn, args[0], args[1])
     elif cmd == "resume":
         m = resume(conn, args[0])
+    elif cmd == "qualify":
+        m = qualify(conn, args[0], args[1], float(args[2]))
     elif cmd == "windows":
         m = set_windows(conn, args[0], json.loads(args[1]))
     elif cmd == "list":
