@@ -38,6 +38,7 @@ Two more watches feed the snapshot and write decisions only on change (issues #3
 from __future__ import annotations
 
 import asyncio
+import calendar
 import hashlib
 import json
 import math
@@ -752,6 +753,21 @@ def write_read(conn, tick: int | None, read: dict, propose: bool, spec: dict | N
     return n
 
 
+def restore_last_llm(conn, now: float | None = None) -> float:
+    """Wall-clock time of our last completed Claude read, from our own `strategy` / `llm_refused` decisions
+    (`created_at` is UTC). A restart then keeps the read cadence instead of buying a fresh call: every redeploy
+    restarts the supervisor, and on 12 Dec that was every few minutes. -inf when there is no earlier read."""
+    try:
+        row = conn.execute("SELECT MAX(created_at) FROM decisions WHERE actor=? AND kind IN ('strategy','llm_refused')",
+                           (ACTOR,)).fetchone()
+        if not row or not row[0]:
+            return -math.inf
+        at = float(calendar.timegm(time.strptime(str(row[0])[:19], "%Y-%m-%d %H:%M:%S")))
+    except (sqlite3.Error, ValueError):
+        return -math.inf
+    return min(at, time.time() if now is None else now)  # a clock that went backwards must not block reads
+
+
 def restore_alert_state(conn) -> tuple[dict | None, dict[str, int]]:
     """Last alert state from our own `alert` decisions (refs snapshot_fee:on:<usd per tick> / snapshot_fee:off
     and debris:<node>:<band>), so a restart does not repeat alerts."""
@@ -975,9 +991,12 @@ async def run() -> None:
                     os.environ.get("STRATEGIST_PROPOSE", "0") == "1",
                     str(Path(db).parent / "macro_samples.jsonl"),
                     float(os.environ.get("STRATEGIST_LLM_MIN_GAP_S", str(LLM_MIN_GAP_S))))
+    st.last_llm = restore_last_llm(conn)  # a restart is not a reason to ask Claude again
+    wait_s = max(0.0, st.llm_every_s - (time.time() - st.last_llm))
     log_decision(conn, None, "status", f"strategist started (model {st.model}, "
                  f"{'Claude on' if st.client else 'no Claude credentials: deterministic only'}, "
-                 f"{'proposing directives' if st.propose else 'advisory only'})")
+                 f"{'proposing directives' if st.propose else 'advisory only'}"
+                 + (f", next scheduled Claude read in about {wait_s:.0f} s" if st.client and wait_s > 0 else "") + ")")
     interval = float(os.environ.get("STRATEGIST_INTERVAL_S", "60"))
     last_error = None
     while True:
