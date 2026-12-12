@@ -135,6 +135,10 @@ def record_stand_run(conn: sqlite3.Connection, request: dict, response: dict, so
                      program_id: str | None = None, tick: int | None = None, source_path: str | None = None) -> str:
     """Store one flight-stand result and return its run_id. Safe to call twice with the same result.
 
+    Recording a run again fills in what the first call left empty (source hash and size, source path,
+    program id, tick) and never overwrites a value already stored. A different source for a run that
+    already has a hash is refused with ValueError: one run flew one program.
+
     `request` is the body sent to POST /v1/company/test-stand/flight and `response` is what came back.
     Pass `source` (the program text that flew) whenever it is known: the hash is what lets the launch gate
     check that the program a mission binds is the one that was qualified.
@@ -144,16 +148,21 @@ def record_stand_run(conn: sqlite3.Connection, request: dict, response: dict, so
     digest = hashlib.sha256(json.dumps([request, slim], sort_keys=True, default=str).encode()).hexdigest()
     run_id = str(response.get("id") or response.get("flight_id") or f"stand-{digest[:16]}")
     payload = request.get("payload_mass_t", request.get("payload_t"))
+    sha = source_sha256(source) if source is not None else None
+    size = len(source.encode() if isinstance(source, str) else source) if source is not None else None
+    program_id = program_id or request.get("program_id")
+    tick = tick if tick is not None else response.get("tick")
+    had = conn.execute("SELECT source_sha256 FROM stand_runs WHERE run_id = ?", (run_id,)).fetchone()
+    if had and had[0] and sha and had[0] != sha:
+        raise ValueError(f"stand run {run_id} is already recorded with source sha256 {had[0][:16]}..., "
+                         f"not {sha[:16]}...: refusing to change which program it flew")
     with conn:
         conn.execute(
             """INSERT OR IGNORE INTO stand_runs (run_id, tick, blueprint_id, program_id, source_sha256, source_bytes,
                source_path, phase, spaceport_id, launch_azimuth_deg, payload_t, outcome, diagnostic,
                achieved_apoapsis_m, achieved_periapsis_m, propellant_remaining_t, fee_charged_usd,
                request_json, response_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (run_id, tick if tick is not None else response.get("tick"), request.get("blueprint_id"),
-             program_id or request.get("program_id"),
-             source_sha256(source) if source is not None else None,
-             len(source.encode() if isinstance(source, str) else source) if source is not None else None,
+            (run_id, tick, request.get("blueprint_id"), program_id, sha, size,
              source_path, response.get("phase", request.get("phase")),
              response.get("spaceport_id", request.get("spaceport_id")),
              response.get("launch_azimuth_deg", request.get("launch_azimuth_deg")),
@@ -163,6 +172,11 @@ def record_stand_run(conn: sqlite3.Connection, request: dict, response: dict, so
              response.get("propellant_remaining_t"), response.get("fee_charged_usd"),
              json.dumps(request, sort_keys=True, default=str), json.dumps(slim, sort_keys=True, default=str)),
         )
+        if had:  # recorded before: fill the gaps, keep what is there
+            conn.execute(
+                """UPDATE stand_runs SET source_sha256 = COALESCE(source_sha256, ?), source_bytes = COALESCE(source_bytes, ?),
+                   source_path = COALESCE(source_path, ?), program_id = COALESCE(program_id, ?), tick = COALESCE(tick, ?)
+                   WHERE run_id = ?""", (sha, size, source_path, program_id, tick, run_id))
     return run_id
 
 

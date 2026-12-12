@@ -2,6 +2,8 @@
 Run: .venv/bin/python -m pytest tests/dev1 -q"""
 import hashlib
 import json
+
+import pytest
 import subprocess
 import sys
 from pathlib import Path
@@ -62,6 +64,40 @@ def test_recording_the_same_result_twice_keeps_one_row(tmp_path):
     first = record_stand_run(conn, PASS_REQ, PASS_RESP, SOURCE)
     assert record_stand_run(conn, PASS_REQ, PASS_RESP, SOURCE) == first
     assert conn.execute("SELECT COUNT(*) FROM stand_runs").fetchone()[0] == 1
+
+
+def test_recording_again_fills_in_a_missing_source_program_and_tick(tmp_path):
+    """The Evaluator's case on #95: first recorded bare, then again with --source and --program-id."""
+    conn = open_db(str(tmp_path / "g.db"))
+    resp = {**PASS_RESP, "id": "flt-1"}
+    assert record_stand_run(conn, PASS_REQ, resp) == "flt-1"
+    assert _row(conn, "flt-1")["source_sha256"] is None
+    assert record_stand_run(conn, PASS_REQ, resp, SOURCE, program_id="gnc-39926", tick=3703,
+                            source_path="flight_sw/ascent_h3s_v1.py") == "flt-1"
+    row = _row(conn, "flt-1")
+    assert row["source_sha256"] == hashlib.sha256(SOURCE.encode()).hexdigest()
+    assert (row["source_bytes"], row["program_id"], row["tick"]) == (len(SOURCE.encode()), "gnc-39926", 3703)
+    assert row["source_path"] == "flight_sw/ascent_h3s_v1.py"
+    assert conn.execute("SELECT COUNT(*) FROM stand_runs").fetchone()[0] == 1
+
+
+def test_recording_again_never_overwrites_a_stored_value(tmp_path):
+    conn = open_db(str(tmp_path / "g.db"))
+    resp = {**PASS_RESP, "id": "flt-2"}
+    record_stand_run(conn, PASS_REQ, resp, SOURCE, program_id="gnc-1", tick=100)
+    record_stand_run(conn, PASS_REQ, resp, program_id="gnc-2", tick=200)   # no source this time
+    row = _row(conn, "flt-2")
+    assert (row["program_id"], row["tick"]) == ("gnc-1", 100)
+    assert row["source_sha256"] == hashlib.sha256(SOURCE.encode()).hexdigest()
+
+
+def test_a_different_source_for_a_recorded_run_is_refused(tmp_path):
+    conn = open_db(str(tmp_path / "g.db"))
+    resp = {**PASS_RESP, "id": "flt-3"}
+    record_stand_run(conn, PASS_REQ, resp, SOURCE)
+    with pytest.raises(ValueError, match="already recorded with source sha256"):
+        record_stand_run(conn, PASS_REQ, resp, SOURCE + "# another version\n")
+    assert _row(conn, "flt-3")["source_sha256"] == hashlib.sha256(SOURCE.encode()).hexdigest()
 
 
 def test_a_passing_run_keeps_orbit_and_propellant_but_not_the_telemetry_lists(tmp_path):
