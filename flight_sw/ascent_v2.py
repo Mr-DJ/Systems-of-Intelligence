@@ -9,16 +9,25 @@ import math
 
 
 def body_mu(telem):
-    # Gravitational parameter without assuming one telemetry layout. A stand run of ascent_h3s_v1 died at T+0 with
-    # KeyError 'body_mu_m3_s2' (issue #54): the live v18.3 server did not send it, though it had earlier in the
-    # day. Fall back to surface gravity x radius^2, then to Earth's constant, so no layout can raise here.
-    mu = telem.get("body_mu_m3_s2", 0.0)
+    # Gravitational parameter, m^3/s^2, without assuming one telemetry layout: every read has a default, so no
+    # layout can raise (a stand run died at T+0 on a missing body_mu_m3_s2, issue #54).
+    # The larger candidate wins. A script mu below the server's makes the script read its perigee too high and
+    # cut off early: the Heavy-3S stand run at tick 3703 cut off 8 km under the script's own figure that way. A
+    # mu that is slightly too large only delays the cutoff.
+    rb = telem.get("body_radius_m", 6371000.0)
+    r = telem.get("r_m", rb)
+    g0 = telem.get("body_g_ms2", 0.0)
+    if g0 <= 0.0:
+        g0 = telem.get("gravity_ms2", 0.0)
+    mu = max(telem.get("body_mu_m3_s2", 0.0), g0 * rb * rb)
     if mu <= 0.0:
-        rb = telem.get("body_radius_m", 6371000.0)
-        g0 = telem.get("body_g_ms2", 0.0)
-        if g0 <= 0.0:
-            g0 = telem.get("gravity_ms2", 0.0)
-        mu = g0 * rb * rb if g0 > 0.0 else 398600441800000.0
+        mu = 398600441800000.0
+    # local gravity x r^2 is the physics value if the server means mu / r^2 by it. Take it when it is higher, but
+    # only within 0.5%: a figure further off means the key is something else, and a mu that is far too large
+    # would stop the script from ever seeing a valid orbit.
+    mu_loc = telem.get("local_g_ms2", 0.0) * r * r
+    if mu_loc > mu and mu_loc < 1.005 * mu:
+        mu = mu_loc
     return mu
 
 
@@ -36,12 +45,30 @@ def apsides(telem):
     if en >= -0.000001:
         return [1000000000000.0, r - rb, ecc]
     a = -mu / (2.0 * en)
-    return [a * (1.0 + ecc) - rb, a * (1.0 - ecc) - rb, ecc]
+    apo = a * (1.0 + ecc) - rb
+    peri = a * (1.0 - ecc) - rb
+    # The server judges the orbit on its own apsides, and the live telemetry carries them.
+    ps = telem.get("periapsis_m", None)
+    pa = telem.get("apoapsis_m", None)
+    if ps != None and pa != None:
+        if abs(ps - peri) < 60000.0 and abs(pa - apo) < 60000.0:
+            # close to ours: take the lower perigee and the higher apoapsis
+            peri = min(peri, ps)
+            apo = max(apo, pa)
+        elif ps > 100000.0 and pa >= ps and pa < 100000000.0:
+            # far from ours but a real orbit: ours is the one that is off, so use the server's
+            peri = ps
+            apo = pa
+            ecc = (pa - ps) / (pa + ps + 2.0 * rb)
+        # anything else (zeros, a missing value) is ignored
+    return [apo, peri, ecc]
 
 
 def step(telem, mem):
     TARGET_H = 200000.0      # m, aim altitude for the end of the burn
-    SECO_PERI = 152000.0     # m, server minimum is 145 km
+    SECO_PERI = 170000.0     # m, server minimum is 145 km
+    SECO_PERI_MIN = 147000.0 # m, perigee the last-chance cutoff accepts
+    APO_GIVE_UP = 320000.0   # m, apoapsis above which the last-chance cutoff applies
     MAX_G = 6.0              # keep well under the 13 g limit
     alt = telem["alt_m"]
     r = telem["r_m"]
@@ -53,8 +80,15 @@ def step(telem, mem):
     peri = orb[1]
     ecc = orb[2]
 
-    # 1. SECO as soon as the orbit is valid (peri >= 145 km, e < 0.22, apo < 4x target)
-    if peri >= SECO_PERI and ecc < 0.2 and apo < 3.0 * TARGET_H:
+    # Engine cutoff. The server's rule: perigee >= 145 km, e < 0.22, apoapsis < 4 x max(target_alt_m, 145 km).
+    apo_cap = 3.5 * max(telem.get("target_alt_m", 0.0), 145000.0)
+    if peri >= SECO_PERI and ecc < 0.2 and apo < min(3.0 * TARGET_H, apo_cap):
+        return {"throttle": 0.0, "pitch_deg": 0.0}
+    # Last-chance cutoff (issues #67, #99). A weak upper stage can circularise low: perigee stops rising while
+    # apoapsis climbs, and the stage would burn dry. Once apoapsis is past APO_GIVE_UP the orbit only gets worse,
+    # so cut off as soon as perigee clears the rule; close to the apoapsis cap, accept a perigee just above it.
+    peri_ok = SECO_PERI_MIN if apo < 0.75 * apo_cap else 145500.0
+    if peri >= peri_ok and ecc < 0.2 and apo > APO_GIVE_UP and apo < apo_cap:
         return {"throttle": 0.0, "pitch_deg": 0.0}
 
     stage = telem["stage_idx"]

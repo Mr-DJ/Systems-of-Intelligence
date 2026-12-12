@@ -135,6 +135,28 @@ def apsides(r, vr, vt):
     return a * (1 + ecc) - R, a * (1 - ecc) - R, ecc
 
 
+ASCENT_KEYS = {"throttle", "active_engines", "pitch_deg", "stage_sep", "fairing_jettison"}
+
+
+def bad_command(cmd, n_engines):
+    """Why a returned command breaks the ascent output contract (FLIGHT_VM_SPEC 2.2), or None."""
+    if not isinstance(cmd, dict):
+        return f"step returned {type(cmd).__name__}, not a dict"
+    extra = set(cmd) - ASCENT_KEYS
+    if extra:
+        return f"unknown ascent command key {sorted(extra)}"
+    for key in ("throttle", "pitch_deg", "active_engines"):
+        if key in cmd:
+            v = cmd[key]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or math.isnan(v) or math.isinf(v):
+                return f"{key} is not a finite number: {v!r}"
+    if not -90.0 <= cmd.get("pitch_deg", 90.0) <= 90.0:
+        return f"pitch_deg outside [-90, 90]: {cmd['pitch_deg']}"
+    if "active_engines" in cmd and not 1 <= cmd["active_engines"] <= n_engines:
+        return f"active_engines outside 1..{n_engines}: {cmd['active_engines']}"
+    return None
+
+
 def load_step(path):
     ns = {"clamp": lambda x, lo, hi: max(lo, min(hi, x)), "fabs": abs, "isnan": math.isnan, "isinf": math.isinf}
     for n in ("sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "exp", "log", "log10",
@@ -145,12 +167,19 @@ def load_step(path):
 
 
 def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0, seed=None, target_alt=220_000.0,
-        verbose=False, t_max=1200.0, max_q=None, vehicle=None, stage_disp=0.0, telem_layout="live"):
+        verbose=False, t_max=1200.0, max_q=None, vehicle=None, stage_disp=0.0, telem_layout="live",
+        telem_g_scale=1.0, server_apsides=True):
     """vehicle: a make_vehicle() dict with any number of stages; default is the Starter Lifter Mk-I.
     stage_disp (e.g. 0.03): per-seed, per-stage +/- spread on each stage's thrust and Isp, on top of the common
     thrust dispersion; a stress case for weak upper stages. 0 (the default) leaves results unchanged.
     telem_layout: "live" sends only keys in the live server's telemetry list (SKILL.md v18.3, no body_mu_m3_s2);
-    "v18.4" adds body_mu_m3_s2 as the downloaded documents describe and as the server sent on the morning runs."""
+    "v18.4" adds body_mu_m3_s2 as the downloaded documents describe and as the server sent on the morning runs.
+    telem_g_scale: scales body_g_ms2, gravity_ms2 and local_g_ms2 in the telemetry only (not the physics). The
+    Heavy-3S stand run at tick 3703 cut off 8 km lower than the script's own perigee, which is what a script mu
+    about 0.07% below the server's does; 0.9993 reproduces it.
+    server_apsides: the live layout also carries the server's own apoapsis_m and periapsis_m (true values here).
+    The result has missed_cutoff_steps: the longest run of steps where the orbit was valid by the server's rule
+    and the script kept thrusting."""
     veh = vehicle or dict(stages=STAGES, fairing_d=FAIRING_D, fairing_l=FAIRING_L, fairing_t=FAIRING_T, bus_t=BUS_T)
     stages = veh["stages"]
     q_lim_faired = max_q if max_q else MAX_Q
@@ -171,6 +200,7 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
     mem = {}
     dt, t = 0.5, 0.0
     peak_q = peak_g = 0.0
+    valid_run = missed_cutoff_steps = 0
     events = []
     sep_state = None  # Stage 1 state at stage_sep, the initial condition for tools/sim_landing.py
 
@@ -197,7 +227,8 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
         apo, peri, ecc = apsides(r, vr, vt)
 
         telem = {"phase": "ascent", "body_id": "earth", "t": t, "alt_m": alt, "r_m": r, "body_radius_m": R,
-                 "body_g_ms2": G0, "gravity_ms2": G0, "local_g_ms2": MU / (r * r), "rot_vel_ms": v_rot,
+                 "body_g_ms2": G0 * telem_g_scale, "gravity_ms2": G0 * telem_g_scale,
+                 "local_g_ms2": MU / (r * r) * telem_g_scale, "rot_vel_ms": v_rot,
                  "target_alt_m": target_alt, "downrange_m": th * R, "v_radial_ms": vr, "v_tangential_ms": vt,
                  "v_rel_tangential_ms": vt - v_rot * (r / R), "v_air_ms": v_air, "speed_ms": math.hypot(vr, vt),
                  "orbital_speed_ms": math.hypot(vr, vt), "mach": mach, "dyn_pressure_pa": q,
@@ -208,7 +239,15 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
                  "fairing_attached": fairing, "wind_shear_ms": live_shear}
         if telem_layout == "v18.4":
             telem["body_mu_m3_s2"] = MU
+        elif server_apsides:
+            telem["apoapsis_m"], telem["periapsis_m"] = apo, peri
         cmd = step(telem, mem) or {}
+        why = bad_command(cmd, s["n"])
+        if why:
+            return dict(outcome="bad_command", error=why, t=t, events=events)
+        valid_now = peri >= MIN_SAFE_PERI and ecc < 0.22 and apo < 4 * max(target_alt, MIN_SAFE_PERI)
+        valid_run = valid_run + 1 if valid_now else 0
+        missed_cutoff_steps = max(missed_cutoff_steps, valid_run - 1)
         thr = float(cmd.get("throttle", 0.0))
         thr = 0.0 if thr < 0.01 else max(0.32, min(1.0, thr))
         throttle_out = thr
@@ -234,7 +273,8 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
             m_end = mass_kg() - (veh["fairing_t"] * 1000.0 if fairing else 0.0)
             dv_left = (stages[last]["isp_vac"] * st_isp[last] * G0 * math.log(m_end / (m_end - fuel[last] * 1000.0))
                        if stage == last and fuel[last] > 0 else 0.0)
-            return dict(dv_left_ms=dv_left, outcome=outcome, t=t, apo_km=apo / 1e3, peri_km=peri / 1e3, ecc=ecc,
+            return dict(dv_left_ms=dv_left, missed_cutoff_steps=missed_cutoff_steps, outcome=outcome, t=t,
+                        apo_km=apo / 1e3, peri_km=peri / 1e3, ecc=ecc,
                         peak_q=peak_q, peak_g=peak_g, s1_fuel_at_sep=mem.get("_s1sep"), events=events,
                         s2_fuel_left=fuel[-1], sep_state=sep_state, fuel_left=list(fuel), stage=stage,
                         mass_t=m / 1000.0)
