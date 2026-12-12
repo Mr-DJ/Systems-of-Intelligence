@@ -7,12 +7,16 @@ import asyncio
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
 
 import httpx
 import websockets
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# Live connection state, read by the supervisor's /status page.
+STATE = {"connected": False, "last_packet_at": None, "last_error": None, "reconnects": 0}
 
 
 def load_env() -> None:
@@ -96,7 +100,9 @@ async def run_ingestor() -> None:
                 url = f"{ws_base}/ws/company/stream?ticket={tkt}&after_seq={last_seq}"
                 async with websockets.connect(url, ping_interval=20, ping_timeout=20, max_size=None) as ws:
                     backoff = 0.5
+                    STATE.update(connected=True, last_error=None)
                     async for raw in ws:
+                        STATE["last_packet_at"] = time.time()
                         msg = json.loads(raw)
                         kind = msg.get("kind")
                         if kind == "hello":
@@ -115,6 +121,7 @@ async def run_ingestor() -> None:
                         elif "seq" in msg:
                             last_seq = max(last_seq, persist_packet(conn, epoch, msg))
             except Exception as exc:  # reconnect with capped backoff, fresh ticket each time
+                STATE.update(connected=False, last_error=repr(exc)[:300], reconnects=STATE["reconnects"] + 1)
                 print(f"[ingestor] reconnecting in {backoff:.1f}s ({exc!r})")
                 await asyncio.sleep(backoff)
                 backoff = min(5.0, backoff * 2.0)

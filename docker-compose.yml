@@ -1,0 +1,16 @@
+# One always-on container. The database lives on the host's local disk (./data), which SQLite needs.
+services:
+  ground-segment:
+    build: .
+    image: ground-segment:latest
+    restart: always
+    env_file: .env
+    environment:
+      DB_PATH: /data/ground_segment.db
+    volumes:
+      - ./data:/data
+    ports:
+      - "8080:8080"
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }

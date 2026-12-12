@@ -6,7 +6,7 @@ Write each person's name next to their role.
 
 | Role | Name | Owns (only this person edits these files) |
 |---|---|---|
-| **Dev 1: Infra & data** | | `ground_segment/ingestor.py`, `ground_segment/schema.sql`, `ground_segment/supervisor.py`, `Dockerfile`, Azure |
+| **Dev 1: Infra & data** | | `ground_segment/ingestor.py`, `ground_segment/schema.sql`, `ground_segment/supervisor.py`, `Dockerfile`, `docker-compose.yml`, `scripts/azure/*` |
 | **Dev 2: Flight software** | | `flight_sw/*`, `tools/sim_ascent.py`, `tools/lint_vm.py` |
 | **Dev 3: Control loop** | | `ground_segment/client.py`, `ground_segment/dispatcher.py`, `ground_segment/daemon.py`, `ground_segment/missions.py` |
 | **Dev 4: Strategy & astro** | | `ground_segment/astro.py`, `ground_segment/lambert.py`, `ground_segment/strategist.py`, `ground_segment/market.py` |
@@ -33,8 +33,9 @@ Each person owning their files means no merge conflicts. To change someone else'
 | 10:30–11:00 | Register the team (`scripts/register_team.sh`, **once**), share the token privately, run `scripts/connect_spacerace.sh` | `whoami` works; `spacerace-docs/` downloaded; spacerace MCP connected |
 | 11:00–11:30 | Run the stream recorder against the live server | `stream_packets` grows every tick; `telemetry_pulse` rows present |
 | 11:30–12:30 | Recorder hardening: reconnect test, `stream_gaps` logging, packet counts per kind | Kill the network for 10 s → no lost packets (or a logged gap) |
-| 12:30–1:30 | `supervisor.py`: runs ingestor + daemon + strategist, `GET /status` on :8080 (`healthy, stream_epoch, last_seq, last_tick, active_missions`) | `curl localhost:8080/status` |
-| 1:30–2:30 | Azure: build `--platform linux/amd64` locally, push to ACR, one Container App, `--min-replicas 1 --max-replicas 1`, secrets as Container App secrets | `/status` live on the Azure URL; local laptop can be closed |
+| 12:30–1:30 | `supervisor.py` (already written) runs ingestor + daemon + strategist and serves `GET /status` on :8080. Wire in `daemon.py` / `strategist.py` as they land | `curl localhost:8080/status` shows `healthy: true` |
+| 1:30–2:00 | Azure, lean setup: **one Standard_B2s VM (about $1 for the day) running Docker**, database on the VM's local disk. `az login` → `bash scripts/azure/create_vm.sh` → `bash scripts/azure/deploy.sh`. Every update afterwards: `bash scripts/azure/deploy.sh` | `/status` live at `http://<vm-ip>:8080/status`; laptops can be closed |
+| After the event | `bash scripts/azure/destroy_vm.sh` (downloads the DB first, asks before deleting) | VM gone, no more cost |
 | 2:30–3:00 | JSON logs, a dashboard or `logs --follow` ready for judges | Demo-ready |
 
 ## Dev 2: Flight software
@@ -134,3 +135,17 @@ For each PR, ask "is there a simpler or cheaper way?" and leave the suggestion a
 
 - Money plan: _(Dev 4, by 11:45)_
 - Home spaceport / azimuth: _(Dev 1 / Dev 4, at 10:45)_
+
+## Claude Code skills (mattpocock/skills)
+
+The repo enables the `mattpocock-skills` plugin in `.claude/settings.json`. When you open the repo in Claude Code, accept the prompt to install it (or run `claude plugin install mattpocock-skills@claude-plugins-official`). Most useful today:
+
+| Who | Skill | Use it for |
+|---|---|---|
+| Everyone | `/grill-with-docs` | Before a non-trivial change: Claude asks questions until it understands the task |
+| Dev 2, Dev 3 | `/tdd` | Red-green-refactor for flight code, dispatcher and missions |
+| Anyone stuck | `/diagnosing-bugs` | Disciplined debugging loop (crash traces, rejected batches) |
+| Evaluator | `/code-review` | First pass on every PR, before the manual checklist |
+| Anyone opening a PR | `/pr` | Writes the PR |
+
+One person runs `/setup-matt-pocock-skills` once for the repo (issue tracker: GitHub issues on Mr-DJ/Systems-of-Intelligence).
