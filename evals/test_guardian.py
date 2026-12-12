@@ -130,3 +130,9 @@ def test_own_bind_receipt_does_not_cause_backoff():
     acts = g.decide([aged(other), mine, pulse(102, sat, other)], state)
     assert state["last_foreign_receipt_tick"] is None
     assert [a["assembly_id"] for a in acts] == ["asm-50013"]
+
+
+def test_geo_campaign_satellite_labels():
+    assert g.target_program("GC7-S1") == g.SAT_PROGRAM
+    assert g.target_program("GC12-S2") == g.SAT_PROGRAM
+    assert g.target_program("GC7-R") is None

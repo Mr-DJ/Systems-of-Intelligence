@@ -46,6 +46,8 @@ def target_program(label: str | None) -> str | None:
         return YARD_PROGRAM
     if label.startswith("GeoSat") or label.startswith("PowerSat"):
         return SAT_PROGRAM
+    if re.fullmatch(r"GC\d+-S\d+", label):  # geo_campaign satellites (GC7-S1); its rockets are GCn-R
+        return SAT_PROGRAM
     return None  # rockets, stages (H3S-*, H3H-*, Lifter-*) and anything else
 
 

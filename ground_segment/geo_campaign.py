@@ -25,7 +25,7 @@ Environment (all optional):
   GEO_CAMPAIGN_FIRST_MISSION_NO    5          used in labels (GC5-R, GC5-K1, GC5-S1) and keys (geoc5:build:0)
   GEO_CAMPAIGN_ASCENT_PROGRAM      gnc-39926  bound to the rocket, phase ascent
   GEO_CAMPAIGN_KEEPALIVE_PROGRAM   edge-43311 step_site bound to the rocket before launch (debris at LEO)
-  GEO_CAMPAIGN_SATELLITE_PROGRAM   edge-42049 step_site bound to every deployed satellite
+  GEO_CAMPAIGN_SATELLITE_PROGRAM   edge-45218 step_site bound to every deployed satellite (site_power_beam_v4)
   GEO_CAMPAIGN_MAX_PROBE_ROUNDS    6          probe rounds per kit count before one kit is left at the stopover
   GEO_CAMPAIGN_PICKUP_STRANDED     1          carry kits stranded at the stopover by earlier missions to GEO
   GEO_CAMPAIGN_CANDIDATES_JSON     the 14 [mode, tof_hours] pairs that worked on 2026-12-12
@@ -110,7 +110,7 @@ class Config:
     first_mission_no: int = 5
     ascent_program: str = "gnc-39926"
     keepalive_program: str = "edge-43311"
-    satellite_program: str = "edge-42049"
+    satellite_program: str = "edge-45218"  # site_power_beam_v4: SEU scrub, storm shed, cold soak (#120)
     max_probe_rounds_full: int = 6
     pickup_stranded: bool = True
     candidates: tuple = DEFAULT_CANDIDATES

@@ -244,8 +244,8 @@ def test_happy_path_two_kits_exact_actions(tmp_path):
     s1, s2 = m["sats"]["GC5-S1"], m["sats"]["GC5-S2"]
     assert ex[12:] == [
         {"kind": "deploy_kit", "kit_id": k1, "label": "GC5-S1"}, {"kind": "deploy_kit", "kit_id": k2, "label": "GC5-S2"},
-        {"kind": "bind_site_autonomy", "assembly_id": s1, "program_id": "edge-42049"},
-        {"kind": "bind_site_autonomy", "assembly_id": s2, "program_id": "edge-42049"},
+        {"kind": "bind_site_autonomy", "assembly_id": s1, "program_id": "edge-45218"},
+        {"kind": "bind_site_autonomy", "assembly_id": s2, "program_id": "edge-45218"},
         {"kind": "scrap_assembly", "assembly_id": rocket}]
     keys = list(dict.fromkeys(fake.posted_keys))
     assert keys == ["geoc5:build:0", "geoc5:fuel:0", "geoc5:bind:0", "geoc5:launch:0", "geoc5:probe:0",
