@@ -157,7 +157,7 @@ def test_the_default_policy_runs_directives_and_ignores_them_in_missions(db, spe
     d = propose(db, [FREE])
     daemon.tick_once(db, spec, policy, RICH, armed=True)
     dispatcher.mark_sent(db, dispatcher.next_to_send(db)["key"], 200, {"queued": 1})
-    stream.receipt(11)
+    stream.receipt(11, summary="order cancelled")
     daemon.tick_once(db, spec, policy, {**RICH, "tick": 11}, armed=True)
     assert status(db, d) == "done"
 

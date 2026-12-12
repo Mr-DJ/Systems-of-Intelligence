@@ -317,6 +317,10 @@ def _wording(action: dict) -> str | None:
     return None
 
 
+# How ok receipts of the kinds in _wording start. An action of any other kind never takes one of these.
+_OTHER_KINDS = r"\s*(bought|sold|refuel\w*|deployed|bound)\b"
+
+
 def _fits(action: dict, receipt: dict) -> bool:
     """Could this receipt be the answer to this action? Failures and queue notices have free wording,
     so those are taken by order."""
@@ -327,9 +331,13 @@ def _fits(action: dict, receipt: dict) -> bool:
         named = set(re.findall(r"\b(?:asm|kit|gnc|edge|bp)[-_][\w-]+", receipt["summary"] or ""))
         ours = {str(v) for v in action.values() if isinstance(v, str)} | {k for v in action.values()
                                                                         if isinstance(v, list) for k in map(str, v)}
-        return not named or bool(named & ours)
+        # Only a kind with recorded wording may skip it and wait for its own receipt. A kind without
+        # (a launch) would then take the next ok receipt from anyone and close a failed launch as done.
+        return not named or bool(named & ours) or _wording(action) is None
     wording = _wording(action)
-    return wording is None or re.search(wording, receipt["summary"] or "", re.IGNORECASE) is not None
+    if wording is None:  # no recorded wording: by order, but never a receipt that is plainly another kind's
+        return re.match(_OTHER_KINDS, receipt["summary"] or "", re.IGNORECASE) is None
+    return re.search(wording, receipt["summary"] or "", re.IGNORECASE) is not None
 
 
 def match_receipts(actions: list[dict], receipts: list[dict], last_first_tick: int,

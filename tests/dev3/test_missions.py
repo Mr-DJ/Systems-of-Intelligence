@@ -646,3 +646,14 @@ def test_windows_need_a_tick_and_a_flight_time(db):
     ms.save(db, windowed())
     with pytest.raises(ValueError):
         ms.set_windows(db, "m1", [{"depart_tick": 3277}])
+
+
+def test_a_craft_already_carrying_the_onward_id_is_seen_arriving_and_waiting_at_the_stopover():
+    # issue #100.2: whether the server renames the craft before or after the burn is not known
+    onward = {**ONWARD, "assembly_id": "asm-2"}
+    renamed = {"assembly_id": "asm-2", "node_id": "sso_polar", "in_transit": False}
+    m = on_telemetry(mission("IN_TRANSIT", destination_node="sso_polar", onward=onward, launched_tick=100),
+                     snap(100 + ms.MISSING_ASSEMBLY_TICKS + 10, assemblies=[renamed]))
+    assert m.state == "AT_STOPOVER"
+    assert on_telemetry(m, snap(m.data["stopover_tick"] + ms.STOPOVER_MISSING_TICKS + 5,
+                                assemblies=[renamed])).state == "AT_STOPOVER"
