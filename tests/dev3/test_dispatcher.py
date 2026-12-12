@@ -240,12 +240,33 @@ def test_an_unsent_batch_that_got_too_old_is_dropped_and_never_sent(db, spec):
 
 
 def test_a_batch_whose_send_keeps_failing_is_given_up_as_unknown_not_sent_late(db, spec):
-    d.enqueue(db, d.build_batch("m", "launch", 10, [BUY], spec))
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
     d.next_to_send(db)                       # attempted: it may have reached the server
     assert d.reconcile(db, 10 + d.STALE_TICKS - 1) == []
-    assert d.next_to_send(db)["key"] == "m:launch:10"            # still retried under the same key
+    assert d.next_to_send(db)["key"] == "m:fuel:10"            # still retried under the same key
     (res,) = d.reconcile(db, 10 + d.STALE_TICKS)
     assert res.outcome == "timeout" and d.next_to_send(db) is None
+
+
+def test_a_launch_or_onward_batch_is_posted_on_its_decision_tick_or_not_at_all(db, spec, stream):
+    for step in d.SAME_TICK_STEPS:
+        stream.pulse(10)
+        d.enqueue(db, d.build_batch("m", step, 10, [BUY], spec))
+        assert d.next_to_send(db)["key"] == f"m:{step}:10"   # posted; say the server answered 503
+        assert d.next_to_send(db)["key"] == f"m:{step}:10"   # same tick: the retry is still allowed
+        stream.pulse(11)
+        assert d.next_to_send(db) is None                    # a tick later: weather / the window may be gone
+        (res,) = d.reconcile(db, 11)
+        assert res.outcome == "timeout"                      # it may have run: unknown, never resent
+        db.execute("DELETE FROM actions_sent"); db.execute("DELETE FROM stream_packets"); db.commit()
+
+
+def test_a_launch_batch_never_posted_in_its_tick_is_dropped_as_stale(db, spec, stream):
+    stream.pulse(11)
+    d.enqueue(db, d.build_batch("m", "launch", 10, [BUY], spec))
+    assert d.next_to_send(db) is None
+    (res,) = d.reconcile(db, 11)
+    assert res.outcome == "stale"
 
 
 def test_after_a_timeout_nothing_is_sent_until_late_receipts_can_no_longer_arrive(db, spec, stream):
@@ -393,3 +414,37 @@ def test_a_row_with_broken_stored_json_does_not_crash_the_outbox(db, spec):
     with db:
         db.execute("UPDATE actions_sent SET http_status = 200, response_json = '{\"response\": \"cut off'")
     assert d.outbox_busy(db) is True and d.next_to_send(db) is None
+
+
+# ---- issue #100: a failed launch must not be closed from someone else's ok receipt
+
+LAUNCH_ACTION = {"kind": "launch_transit", "assembly_id": "asm-1", "destination_node": "leo_parking",
+                 "launch_azimuth_deg": 90.0}
+
+
+def _receipt(seq, ok, summary, tick=101):
+    return {"seq": seq, "tick": tick, "ok": ok, "queued": False, "summary": summary, "created_id": None,
+            "command_id": None, "execute_tick": None}
+
+
+def test_a_failed_launch_is_not_closed_as_done_by_another_senders_ok_receipt():
+    ours_fail = _receipt(10, False, "launch refused: blueprint bp-3 not certified")
+    other_ok = _receipt(11, True, "bought 5.00t lox at earth_andoya for $700", tick=103)
+    (got,) = d.match_receipts([LAUNCH_ACTION], [ours_fail, other_ok], 2**62)
+    assert got["seq"] == 10 and not got["ok"]
+
+
+def test_a_launch_never_takes_an_ok_receipt_that_is_plainly_another_kinds():
+    for summary in ("bought 5.00t lox at earth_andoya for $700", "refueled asm-9 at earth_andoya: onboard now 5t",
+                    "deployed kit kit-2 as 'X' (asm-7) at sso_polar", "bound Edge Site Autonomy 'c' (edge-1) to asm-7"):
+        assert d.match_receipts([LAUNCH_ACTION], [_receipt(11, True, summary)], 2**62) == []
+    (got,) = d.match_receipts([LAUNCH_ACTION], [_receipt(12, True, "ORBIT ACHIEVED (flt-5)")], 2**62)
+    assert got["ok"]
+
+
+def test_a_purchase_still_skips_a_failure_that_names_someone_elses_assembly():
+    buy = {"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": 5.0}
+    foreign = _receipt(10, False, "refuel refused: asm-999 not at pad")
+    mine = _receipt(11, True, "bought 5.00t lox at earth_andoya for $700")
+    (got,) = d.match_receipts([buy], [foreign, mine], 2**62)
+    assert got["seq"] == 11

@@ -145,8 +145,10 @@ def compute_cluster_pflops(pass_bandwidth_kbps: float | None = None, junction_te
 def transmitter_mwh(node: str, gen_kw: float = 420.0, units: int = 1,
                     draw_kw: float = TRANSMITTER_DRAW_KW) -> float:
     """MWh/tick beamed = (generation - the module's own draw) x 8.64 h x orbital coupling x sunlit duty.
-    ASSUMPTION: everything the module generates beyond its own 12 kW draw is beamable."""
-    coupling = BEAM_COUPLING.get(node, 0.62 if node.startswith("leo") else 0.5)
+    ASSUMPTION: everything the module generates beyond its own 12 kW draw is beamable.
+    Only Earth orbital shells sell into beamed_energy (live SKILL.md v18.3: geo_ring 1.00, meo_ring and
+    sso_polar 0.88, LEO shells 0.62), so any other node, e.g. eml4_shipyard or lunar_gateway, returns 0."""
+    coupling = BEAM_COUPLING.get(node, 0.62 if node.startswith("leo") else 0.0)
     return max(0.0, gen_kw - draw_kw) / 1000.0 * SIM_HOURS_PER_TICK * coupling * sunlit_duty(node) * units
 
 
@@ -343,6 +345,42 @@ def power_thermal_budget(modules: dict[str, int], catalog_modules: list[dict], n
             "storage_kwh": store, "eclipse_need_kwh": eclipse_kwh, "mass_t": mass, "import_cost_usd": cost,
             "power_ok": gen >= draw, "thermal_ok": T_eq <= T_COMPUTE_FULL_K, "eclipse_ok": store >= eclipse_kwh,
             "ok": gen >= draw and T_eq <= T_COMPUTE_FULL_K and store >= eclipse_kwh}
+
+
+# Off-Earth bill-of-materials fields in catalog .modules[] (tonnes per module).
+OFF_EARTH_BOM = ("fab_rare_t", "fab_semiconductors_t", "fab_pgms_t", "fab_thorium_t")
+# Largest totals the live server built on Earth (2026-12-12): one solar_power_transmitter (rare 0.40, semis 0.45;
+# PowerSat-1T = frame_orbital + transmitter + radiator + battery_bank, 9.8 t, $127k) and one compute_cluster
+# (rare 0.30, semis 0.75). No pgms/thorium design has been tried.
+EARTH_OK_BOM = {"fab_rare_t": 0.40, "fab_semiconductors_t": 0.75, "fab_pgms_t": 0.0, "fab_thorium_t": 0.0}
+# Smallest totals it refused ("requires Vacuum Orbital Shipyard assembly"): two transmitters.
+EARTH_REFUSED_BOM = {"fab_rare_t": 0.80, "fab_semiconductors_t": 0.90}
+
+
+def earth_buildable(modules: dict[str, int] | list[str], catalog_modules: list[dict]) -> tuple[bool, dict]:
+    """Can this design be built at an Earth spaceport, or does it need an orbital shipyard?
+
+    Sums `OFF_EARTH_BOM` over the modules ({"kind": count} or a list of kinds, repeats allowed). Returns
+    (buildable, {field: total, ..., "band": "known_good" | "unverified" | "refused"}). The server's real
+    threshold is unknown: True only at or below every `EARTH_OK_BOM` total; "refused" at or above both refused
+    rare or semis total. Anything in between is unverified and returned as not buildable."""
+    counts = dict(modules) if isinstance(modules, dict) else {}
+    if not isinstance(modules, dict):
+        for kind in modules:
+            counts[kind] = counts.get(kind, 0) + 1
+    spec = {m["kind"]: m for m in catalog_modules}
+    totals = {f: 0.0 for f in OFF_EARTH_BOM}
+    for kind, n in counts.items():
+        for f in OFF_EARTH_BOM:
+            totals[f] += n * (spec[kind].get(f) or 0.0)
+    eps = 1e-9
+    if all(totals[f] <= EARTH_OK_BOM[f] + eps for f in OFF_EARTH_BOM):
+        band = "known_good"
+    elif all(totals[f] >= v - eps for f, v in EARTH_REFUSED_BOM.items()):
+        band = "refused"
+    else:
+        band = "unverified"
+    return band == "known_good", {**totals, "band": band}
 
 
 # --------------------------------------------------------------------------- spaceports

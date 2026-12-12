@@ -102,7 +102,7 @@ class CommandAudit:
         return cmd
 
 
-def sweep(script: Path, azimuths, winds, payloads, seeds: int):
+def sweep(script: Path, azimuths, winds, payloads, seeds: int, vehicle: str = "mk1", stage_disp: float = 0.0):
     cells = []
     issues: dict[str, int] = {}
     for az, wind, payload in itertools.product(azimuths, winds, payloads):
@@ -111,7 +111,8 @@ def sweep(script: Path, azimuths, winds, payloads, seeds: int):
         for sd in range(seeds):
             audit = CommandAudit(load_vm_step(script))
             try:
-                res = sim_ascent.fly(audit, az=az, live_shear=wind, payload=payload, seed=sd)
+                res = sim_ascent.fly(audit, az=az, live_shear=wind, payload=payload, seed=sd,
+                                     vehicle=sim_ascent.VEHICLES[vehicle](), stage_disp=stage_disp)
             except Exception as exc:  # noqa: BLE001 - any exception is a charged script_error on the stand
                 res = {"outcome": "script_error", "error": f"{type(exc).__name__}: {exc}"}
             for k, v in audit.issues.items():
@@ -276,6 +277,9 @@ def main() -> int:
     ap.add_argument("--wind", type=float, nargs="+", default=[0.0, 25.0])
     ap.add_argument("--payload", type=float, nargs="+", default=[0.0, 13.5])
     ap.add_argument("--min-success", type=float, default=0.98)
+    ap.add_argument("--vehicle", choices=sorted(sim_ascent.VEHICLES), default="mk1",
+                    help="vehicle in tools/sim_ascent.py VEHICLES (heavy3s = blueprint bp-38505)")
+    ap.add_argument("--stage-disp", type=float, default=0.0, help="per-stage thrust/Isp spread per seed, e.g. 0.03")
     ap.add_argument("--claude", action="store_true", help="add a Claude Fable 5.2 review (uses API credits)")
     ap.add_argument("--out", type=Path, help="also write the report to this Markdown file")
     a = ap.parse_args()
@@ -303,7 +307,7 @@ def main() -> int:
         plan = (f"{LANDING_PLAN}\n\n## Paired ascent script `{PAIRED_ASCENT.name}` (passes the same lint; its own "
                 f"sweep reaches orbit in every cell)\n```python\n{PAIRED_ASCENT.read_text()}\n```")
     elif go:
-        cells, issues = sweep(a.script, a.az, a.wind, a.payload, a.seeds)
+        cells, issues = sweep(a.script, a.az, a.wind, a.payload, a.seeds, a.vehicle, a.stage_disp)
         table = sweep_table(cells)
         weak = [c for c in cells if c["ok"] / c["n"] < a.min_success]
         report += [f"## 2. Sandboxed sim sweep (gate: every cell >= {a.min_success:.0%})", table, ""]
@@ -311,7 +315,9 @@ def main() -> int:
                 "sim then reproduces to 0.01 t of Stage 2 propellant; air density and mass are held "
                 "fixed within each 0.5 s RK4 step; no attitude dynamics; active_engines is ignored; the launch "
                 "site is earth_andoya (69.294 N, 18 m, azimuth corridor -20..95 deg); the server may send telem "
-                "keys the sim does not and vice versa.")
+                "keys the sim does not and vice versa." + (
+                    f" Vehicle {a.vehicle}: never flown on the stand; the second stage_sep (S2->S3) is honoured in the "
+                    "sim but the VM spec does not say the server honours it." if a.vehicle != "mk1" else ""))
         plan = f"Planned stand run: payload {max(a.payload):g} t, azimuth {a.az[0]:g} deg."
     if go:
         if issues:

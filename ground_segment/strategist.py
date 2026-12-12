@@ -25,19 +25,30 @@ Two deterministic watches run every step, with or without Claude, and write `ale
   per node; alerts when a node holding our assemblies crosses 25/50/90% or a target shell changes band.
   The rules do not say how collision_risk_pct becomes a loss probability, so no survival factor is applied:
   shells at or above 50% are flagged "do not send hardware".
+
+Two more watches feed the snapshot and write decisions only on change (issues #31, #41):
+- RFPs: the public /v1/rfps (fetched at most every 5 min, last good copy kept). The snapshot lists RFPs still open
+  for bids (bid_deadline_tick in the future) with payout, requirement and deadlines, plus counts of closed ones;
+  a new open RFP writes one `alert`. RFP, consortium and utility text is written by other teams and the
+  organizers, so only numbers, ids and enumerated fields reach Claude: titles, bids and company names never do.
+- Our own directives: the last few strategist directives with the governor's `status` and `verdict` go into the
+  snapshot, and a `directive_outcome` decision is written once when one is rejected, done, failed or waiting on
+  a person (pending with a "needs a person" verdict).
 """
 from __future__ import annotations
 
 import asyncio
+import calendar
 import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
 
-from . import dispatcher, market
+from . import dispatcher, lessons, market
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MODEL = "claude-fable-5-2"
@@ -54,6 +65,7 @@ RISK_BANDS = (25.0, 50.0, 90.0)                  # collision_risk_pct band edges
 BAND_LABEL = ("<25%", "25-50%", "50-90%", ">=90%")
 DO_NOT_SEND_PCT = 50.0                           # no rule turns risk into a loss probability: flag, don't multiply
 CATALOG_EVERY_S = 300.0                          # /v1/catalog is ~180 KB: at most one fetch per 5 min
+RFPS_EVERY_S = 300.0                             # /v1/rfps: at most one fetch per 5 min
 FEE_SINGLE_USD = (150.0, 450.0)                  # one metered pull charge (observed $230-$290, rising slowly)
 FEE_MAX_PER_TICK = 8                             # more charges than this in one tick is not a fee
 FEE_TOL = 0.08                                   # a drop matches n charges when drop/n is within 8% of the unit
@@ -70,7 +82,11 @@ estimate. The team has decided not to spend money or launch until the cause of e
 respect that, and mark any move that costs money as needing team approval. Never invent action fields: if you \
 propose game actions, use only the action kinds named in the snapshot, or leave actions empty.
 
-Two deterministic watches are in the snapshot. `snapshot_fees`: metered pulls of company telemetry/state inferred from tick-to-tick cash drops that no action receipt explains (the pulse has no fee counter). Per /docs/protocol, compact telemetry pulls beyond 2 per 16 ticks cost $150-$5,000 each and full state pulls beyond 1 per 32 ticks cost $2,500-$25,000; the team's recorder uses the free stream, so any drain is waste to stop (charges_per_16_ticks, avg_charge_usd, drain_per_tick_usd, projected_loss_to_end_usd). `debris`: public catalog collision_risk_pct and orbital_debris_t at the nodes holding our assemblies or inbound transits (`our_nodes`), at the candidate shells (`targets`), and recent orbital impacts. The rules do not say how collision_risk_pct becomes a loss probability, so do not invent one: treat any node at or above 50% as "do not send hardware", say so, and prefer shells below it. Forecasts carry `target_node` and `do_not_send_hardware`; a forecast for an unsafe shell is not a reason to launch. `reach`: what our current rocket can carry to each Earth shell from the home spaceport, from a model calibrated to two server stand runs (`max_payload_t`, `carries_a_station`); forecasts repeat it as `current_lifter_max_payload_t`. Never recommend sending a station to a shell listed in `unreachable_with_a_station` with the current rocket: say that it needs a new vehicle design first, which is a separate cost and risk. When `reach` is null the model is not installed; say that reachability is unknown rather than assuming it."""
+Two deterministic watches are in the snapshot. `snapshot_fees`: metered pulls of company telemetry/state inferred from tick-to-tick cash drops that no action receipt explains (the pulse has no fee counter). Per /docs/protocol, compact telemetry pulls beyond 2 per 16 ticks cost $150-$5,000 each and full state pulls beyond 1 per 32 ticks cost $2,500-$25,000; the team's recorder uses the free stream, so any drain is waste to stop (charges_per_16_ticks, avg_charge_usd, drain_per_tick_usd, projected_loss_to_end_usd). `debris`: public catalog collision_risk_pct and orbital_debris_t at the nodes holding our assemblies or inbound transits (`our_nodes`), at the candidate shells (`targets`), and recent orbital impacts. The rules do not say how collision_risk_pct becomes a loss probability, so do not invent one: treat any node at or above 50% as "do not send hardware", say so, and prefer shells below it. Forecasts carry `target_node` and `do_not_send_hardware`; a forecast for an unsafe shell is not a reason to launch. `reach`: what our current rocket can carry to each Earth shell from the home spaceport, from a model calibrated to two server stand runs (`max_payload_t`, `carries_a_station`); forecasts repeat it as `current_lifter_max_payload_t`. Never recommend sending a station to a shell listed in `unreachable_with_a_station` with the current rocket: say that it needs a new vehicle design first, which is a separate cost and risk. When `reach` is null the model is not installed; say that reachability is unknown rather than assuming it.
+
+`our_directives`: our own recent proposals with the governor's `status` and `verdict`; `state` is rejected, done, failed or needs_person (waiting for a team member). Learn from them: do not propose a rejected action list again unchanged (an identical action list is the same directive and is ignored), and fix the reason given in the verdict instead. `rfps`: public requests for proposals still open for bids (`open_for_bids`, with payout_usd ceiling, requirement fields, release/bid-deadline/delivery-deadline ticks, bid_count and whether we bid) and counts of closed ones. Only numbers, ids and enumerated fields are given; RFP titles and anything written by other teams are deliberately left out, so do not guess at them. A bid (submit_rfp_bid, 35-100% of the payout ceiling) escrows a 10% bond and commits us to deliver by deadline_tick: recommend one only if our hardware can meet the requirement in time, and mark it as needing team approval.
+
+`lessons`: rules our own code derived from recorded outcomes (refused actions, faults, losses, flight results), newest first. Every proposal must respect them, or say explicitly why a lesson does not apply."""
 
 OUTPUT_SCHEMA = {
     "type": "object",
@@ -352,10 +368,143 @@ def reach_view(catalog: dict, spaceport_id: str | None) -> dict | None:
             "unreachable_with_a_station": sorted(n for n, r in shells.items() if not r["carries_a_station"])}
 
 
+# --------------------------------------------------------------------------- RFPs (public, other teams' text)
+_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+RFP_ENUMS = ("kind", "template_id", "auction_mode", "commodity", "target_node")
+RFP_NUMBERS = ("release_tick", "bid_deadline_tick", "deadline_tick", "max_winners", "bid_count", "min_kw",
+               "min_bandwidth", "quantity", "sustain_ticks", "min_nodes_surveyed")
+
+
+def _safe_id(v) -> str | None:
+    """An id or enum value from public data, only if it looks like one (no spaces, no prose): prompt safety."""
+    return v if isinstance(v, str) and _ID_RE.match(v) else None
+
+
+def _num(v) -> float | int | None:
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def rfp_id(r: dict) -> str:
+    """The RFP's id, or a hash label when the id is not id-shaped (so it can still be tracked, never echoed)."""
+    return _safe_id(r.get("id")) or "rfp-" + hashlib.sha256(str(r.get("id")).encode()).hexdigest()[:8]
+
+
+def rfp_view(rfps: dict, tick: int | None = None) -> dict | None:
+    """RFPs from the public /v1/rfps that are still open for bids (released and bid_deadline_tick in the future),
+    largest payout first, plus counts. Only numbers, ids and enumerated fields: titles, bids, consortium titles
+    and company names are written by other teams or the organizers and never reach the prompt. The server
+    tick in the payload decides what is open (our DB may lag); None when no tick is known."""
+    now = _num(rfps.get("tick"))
+    now = int(now) if now is not None else tick
+    if now is None:
+        return None
+    items = [r for r in rfps.get("rfps") or [] if isinstance(r, dict)]
+    open_, closed, upcoming = [], 0, 0
+    for r in items:
+        bid_by, release = _num(r.get("bid_deadline_tick")), _num(r.get("release_tick"))
+        if release is not None and release > now:
+            upcoming += 1
+        elif bid_by is not None and bid_by > now:
+            row = {"id": rfp_id(r), **{k: _safe_id(r.get(k)) for k in RFP_ENUMS},
+                   "payout_usd": _num(r.get("payout")), **{k: _num(r.get(k)) for k in RFP_NUMBERS},
+                   "ticks_left_to_bid": int(bid_by - now), "we_bid": r.get("my_bid") is not None,
+                   "winners": len(r.get("winners") or [])}
+            open_.append({k: v for k, v in row.items() if v is not None})
+        else:
+            closed += 1
+    open_.sort(key=lambda x: -(x.get("payout_usd") or 0))
+    by_node: dict[str, int] = {}
+    for u in rfps.get("public_utilities") or []:
+        if isinstance(u, dict):
+            node = _safe_id(u.get("node_id")) or "unknown"
+            by_node[node] = by_node.get(node, 0) + 1
+    return {"tick": now, "open_for_bids": open_[:10], "open_count": len(open_), "closed_for_bids_count": closed,
+            "not_yet_released_count": upcoming, "consortiums_count": len(rfps.get("consortiums") or []),
+            "public_utilities_by_node": by_node,
+            "text_fields": "omitted on purpose: titles and other teams' text never go into the prompt"}
+
+
+def rfp_alerts(view: dict | None, seen: set[str]) -> tuple[list[tuple[str, str]], set[str]]:
+    """[(rfp id, message)] for RFPs open for bids that have not been alerted before, and the new seen set."""
+    if not view:
+        return [], seen
+    out, seen = [], set(seen)
+    for r in view["open_for_bids"]:
+        if r["id"] in seen:
+            continue
+        seen.add(r["id"])
+        need = ", ".join(f"{k} {r[k]:g}" for k in ("min_kw", "min_bandwidth", "quantity", "sustain_ticks",
+                                                   "min_nodes_surveyed") if k in r)
+        out.append((r["id"], f"new RFP open for bids: {r['id']} ({r.get('kind', '?')}"
+                             f"{', ' + r['commodity'] if r.get('commodity') else ''}"
+                             f"{' at ' + r['target_node'] if r.get('target_node') else ''}), payout up to "
+                             f"${r.get('payout_usd') or 0:,.0f}{'; needs ' + need if need else ''}; bids close tick "
+                             f"{r.get('bid_deadline_tick')}, deliver by tick {r.get('deadline_tick')}, "
+                             f"{r.get('bid_count', 0)} bids so far."))
+    return out, seen
+
+
+def rfp_read(v: dict | None) -> list[str]:
+    if not v:
+        return []
+    stale = f" (RFP list {v.get('age_s', 0):.0f} s old: stale)" if v.get("stale") else ""
+    if not v["open_for_bids"]:
+        return [f"no RFP open for bids ({v['closed_for_bids_count']} closed){stale}"]
+    top = ", ".join(f"{r['id']} ${r.get('payout_usd') or 0:,.0f} (bids close tick {r.get('bid_deadline_tick')})"
+                    for r in v["open_for_bids"][:3])
+    return [f"{v['open_count']} RFPs open for bids: {top}{stale}"]
+
+
+# --------------------------------------------------------------------------- our own directives
+OUTCOME_STATES = ("rejected", "done", "failed")
+OUTCOME_PHRASE = {"rejected": "was rejected by the governor", "done": "is done", "failed": "failed",
+                  "needs_person": "is waiting on a person to approve it"}
+
+
+def directive_state(status: str | None, verdict: str | None) -> str | None:
+    """rejected | done | failed | needs_person (pending with a governor 'needs a person' verdict) | None."""
+    if status in OUTCOME_STATES:
+        return status
+    if status == "pending" and (verdict or "").startswith("needs a person"):
+        return "needs_person"
+    return None
+
+
+def our_directives(conn, n: int = 8) -> list[dict]:
+    """The strategist's own latest directives, newest first, with the governor's status and verdict."""
+    out = []
+    for r in conn.execute("SELECT id, title, status, verdict, created_tick, actions_json FROM directives "
+                          "WHERE source = ? ORDER BY id DESC LIMIT ?", (ACTOR, n)):
+        try:
+            acts = json.loads(r["actions_json"])
+        except (TypeError, ValueError):
+            acts = None
+        kinds = sorted({a["kind"] for a in acts if isinstance(a, dict) and isinstance(a.get("kind"), str)}) \
+            if isinstance(acts, list) else []
+        out.append({"id": r["id"], "title": (r["title"] or "")[:120], "kinds": kinds, "status": r["status"],
+                    "state": directive_state(r["status"], r["verdict"]), "verdict": (r["verdict"] or "")[:240],
+                    "created_tick": r["created_tick"]})
+    return out
+
+
+def directive_alerts(rows: list[dict], seen: dict[int, str]) -> tuple[list[tuple[int, str, str]], dict[int, str]]:
+    """[(id, state, message)] for our directives whose outcome state is new, and the new state map."""
+    out, seen = [], dict(seen)
+    for d in reversed(rows):  # oldest first
+        st = d["state"]
+        if st is None or seen.get(d["id"]) == st:
+            continue
+        seen[d["id"]] = st
+        out.append((d["id"], st, f"our directive-{d['id']} \"{d['title']}\" ({', '.join(d['kinds']) or 'no actions'}) "
+                                 f"{OUTCOME_PHRASE[st]}: {d['verdict'] or 'no verdict'}"))
+    return out, seen
+
+
 def situation(conn, macro: dict | None, samples: list[dict] | None = None, catalog: dict | None = None,
-              catalog_meta: dict | None = None) -> dict:
+              catalog_meta: dict | None = None, rfps: dict | None = None, rfps_meta: dict | None = None) -> dict:
     """Deterministic snapshot: cash trend, revenue counters, assemblies, recent receipts/flights, market,
-    snapshot-fee drain and, with a catalog, debris risk (`catalog_meta`: age_s, last_fetch_ok)."""
+    snapshot-fee drain, our own directives and, with a catalog, debris risk (`catalog_meta`: age_s,
+    last_fetch_ok), and with an RFP list, the RFPs open for bids (numbers and ids only)."""
     pulses = recent_pulses(conn)
     s: dict = {"have_telemetry": bool(pulses)}
     if pulses:
@@ -392,6 +541,14 @@ def situation(conn, macro: dict | None, samples: list[dict] | None = None, catal
         s["recent_flights"] = [dict(r) for r in conn.execute(
             "SELECT flight_id, tick, phase, outcome, substr(diagnostic,1,200) AS diagnostic FROM flight_logs "
             "ORDER BY tick DESC LIMIT 5")]
+    if "directives" in t:
+        s["our_directives"] = our_directives(conn)
+    if "decisions" in t:
+        s["lessons"] = lessons.recent(conn)
+    if rfps:
+        v = rfp_view(rfps, s.get("tick"))
+        if v is not None:
+            s["rfps"] = {**v, **(rfps_meta or {})}
     if macro:
         sectors = market.sectors_of(macro)
         s["market"] = {k: {"world_supply": round(v["tick_world_supply"], 1), "demand_capacity": round(v["demand_capacity"], 1),
@@ -423,7 +580,8 @@ def situation(conn, macro: dict | None, samples: list[dict] | None = None, catal
 
 def deterministic_read(s: dict) -> str:
     if not s.get("have_telemetry"):
-        return " ".join(["No telemetry_pulse in the DB yet; waiting for the recorder."] + debris_read(s.get("debris")))
+        return " ".join(["No telemetry_pulse in the DB yet; waiting for the recorder."] + debris_read(s.get("debris"))
+                        + rfp_read(s.get("rfps")))
     parts = [f"tick {s['tick']}: cash ${s['cash']:,.0f} ({s['cash_change_per_tick']:+,.0f}/tick over "
              f"{s['window_ticks']} ticks), revenue {s['revenue_per_tick']:+,.0f}/tick, "
              f"{len(s['assemblies'])} assemblies, weather {s['home_weather']}"]
@@ -445,6 +603,10 @@ def deterministic_read(s: dict) -> str:
     if reach and reach["unreachable_with_a_station"]:
         parts.append(f"{reach['vehicle']} cannot carry a station (>= {reach['min_station_t']} t) to: "
                      + ", ".join(reach["unreachable_with_a_station"]))
+    parts.extend(rfp_read(s.get("rfps")))
+    waiting = [d["id"] for d in s.get("our_directives") or [] if d["state"] == "needs_person"]
+    if waiting:
+        parts.append("our directives waiting on a person: " + ", ".join(f"directive-{i}" for i in waiting))
     return "; ".join(parts)
 
 
@@ -537,6 +699,16 @@ async def ask_claude(client, s: dict, model: str) -> dict:
 
 
 # --------------------------------------------------------------------------- writes
+def learn(conn) -> int:
+    """Record new lessons from recorded outcomes (lessons.py). Never raises: a bad row must not break a step."""
+    try:
+        return lessons.record(conn, lessons.extract(conn))
+    except Exception as e:  # noqa: BLE001
+        print(json.dumps({"service": "strategist", "event": "lessons_error", "error": f"{type(e).__name__}: {e}"[:300]}),
+              flush=True)
+        return 0
+
+
 def log_decision(conn, tick: int | None, kind: str, message: str, ref: str | None = None) -> None:
     conn.execute("INSERT INTO decisions (tick, actor, kind, ref, message) VALUES (?,?,?,?,?)",
                  (tick, ACTOR, kind, ref, message[:4000]))
@@ -595,6 +767,21 @@ def write_read(conn, tick: int | None, read: dict, propose: bool, spec: dict | N
     return n
 
 
+def restore_last_llm(conn, now: float | None = None) -> float:
+    """Wall-clock time of our last completed Claude read, from our own `strategy` / `llm_refused` decisions
+    (`created_at` is UTC). A restart then keeps the read cadence instead of buying a fresh call: every redeploy
+    restarts the supervisor, and on 12 Dec that was every few minutes. -inf when there is no earlier read."""
+    try:
+        row = conn.execute("SELECT MAX(created_at) FROM decisions WHERE actor=? AND kind IN ('strategy','llm_refused')",
+                           (ACTOR,)).fetchone()
+        if not row or not row[0]:
+            return -math.inf
+        at = float(calendar.timegm(time.strptime(str(row[0])[:19], "%Y-%m-%d %H:%M:%S")))
+    except (sqlite3.Error, ValueError):
+        return -math.inf
+    return min(at, time.time() if now is None else now)  # a clock that went backwards must not block reads
+
+
 def restore_alert_state(conn) -> tuple[dict | None, dict[str, int]]:
     """Last alert state from our own `alert` decisions (refs snapshot_fee:on:<usd per tick> / snapshot_fee:off
     and debris:<node>:<band>), so a restart does not repeat alerts."""
@@ -614,6 +801,24 @@ def restore_alert_state(conn) -> tuple[dict | None, dict[str, int]]:
         except (IndexError, ValueError):
             continue
     return fee, bands
+
+
+def restore_seen(conn) -> tuple[set[str], dict[int, str]]:
+    """RFP ids already alerted (refs rfp:<id>) and the last outcome state logged per directive (refs
+    directive:<id>:<state>), from our own decisions, so a restart does not repeat them."""
+    rfps, states = set(), {}
+    try:
+        rows = conn.execute("SELECT ref FROM decisions WHERE actor=? AND kind IN ('alert', 'directive_outcome') "
+                            "AND (ref LIKE 'rfp:%' OR ref LIKE 'directive:%') ORDER BY id", (ACTOR,)).fetchall()
+    except sqlite3.Error:
+        return rfps, states
+    for r in rows:
+        part = str(r[0]).split(":")
+        if part[0] == "rfp" and len(part) == 2:
+            rfps.add(part[1])
+        elif part[0] == "directive" and len(part) == 3 and part[1].isdigit():
+            states[int(part[1])] = part[2]
+    return rfps, states
 
 
 # --------------------------------------------------------------------------- loop
@@ -648,6 +853,19 @@ async def fetch_catalog(base_url: str) -> dict | None:
     return data if isinstance(data, dict) and isinstance(data.get("nodes"), list) else None
 
 
+async def fetch_rfps(base_url: str) -> dict | None:
+    """Public /v1/rfps ($0, no token sent). None on any network or shape problem: never raises."""
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as c:
+            r = await c.get(f"{base_url}/v1/rfps")
+            r.raise_for_status()
+            data = r.json()
+    except Exception:  # noqa: BLE001 - a network or decode failure must not stop the step
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("rfps"), list) else None
+
+
 class Strategist:
     def __init__(self, conn, client=None, model: str = DEFAULT_MODEL, base_url: str = "",
                  llm_every_s: float = 600.0, propose: bool = False, samples_path: str | None = None,
@@ -663,7 +881,25 @@ class Strategist:
         self.catalog: dict | None = None
         self.catalog_at = self.catalog_tried_at = -math.inf
         self.catalog_ok = True
+        self.rfps: dict | None = None
+        self.rfps_at = self.rfps_tried_at = -math.inf
+        self.rfps_ok = True
         self.fee_state, self.debris_bands = restore_alert_state(conn)
+        self.rfps_seen, self.directive_states = restore_seen(conn)
+
+    async def refresh_rfps(self, now: float, rfps: dict | None = None) -> None:
+        """Use a given RFP list, or fetch at most every RFPS_EVERY_S; on failure keep the last good one."""
+        if rfps is None and self.base_url and now - self.rfps_tried_at >= RFPS_EVERY_S:
+            self.rfps_tried_at = now
+            rfps = await fetch_rfps(self.base_url)
+            self.rfps_ok = rfps is not None
+        if rfps is not None:
+            self.rfps, self.rfps_at = rfps, now
+
+    def rfps_meta(self, now: float) -> dict:
+        age = now - self.rfps_at
+        return {"age_s": round(age), "last_fetch_ok": self.rfps_ok,
+                "stale": (not self.rfps_ok) or age > 2 * RFPS_EVERY_S}
 
     async def refresh_catalog(self, now: float, catalog: dict | None = None) -> None:
         """Use a given catalog, or fetch at most every CATALOG_EVERY_S; on failure keep the last good one."""
@@ -695,16 +931,30 @@ class Strategist:
                 log_decision(self.conn, tick, "alert", text, ref=f"debris:{node}:{band}")
             if alerts:
                 why.append("debris alert")
+        new_rfps, self.rfps_seen = rfp_alerts(s.get("rfps"), self.rfps_seen)
+        for rid, text in new_rfps:
+            log_decision(self.conn, tick, "alert", text, ref=f"rfp:{rid}")
+        if new_rfps:
+            why.append("new RFP open for bids")
+        outcomes, self.directive_states = directive_alerts(s.get("our_directives") or [], self.directive_states)
+        for did, state, text in outcomes:
+            log_decision(self.conn, tick, "directive_outcome", text, ref=f"directive:{did}:{state}")
+        if outcomes:
+            why.append("our directive changed status")
         return why
 
-    async def step(self, now: float | None = None, macro: dict | None = None, catalog: dict | None = None) -> dict:
+    async def step(self, now: float | None = None, macro: dict | None = None, catalog: dict | None = None,
+                   rfps: dict | None = None) -> dict:
         now = time.time() if now is None else now
         if macro is None and self.base_url:
             macro = await fetch_macro(self.base_url)
         await self.refresh_catalog(now, catalog)
+        await self.refresh_rfps(now, rfps)
         samples = market.record_macro_sample(self.samples_path, macro) if (macro and self.samples_path) else []
+        await asyncio.to_thread(learn, self.conn)
         s = await asyncio.to_thread(situation, self.conn, macro, samples, self.catalog,
-                                    self.catalog_meta(now) if self.catalog else None)
+                                    self.catalog_meta(now) if self.catalog else None,
+                                    self.rfps, self.rfps_meta(now) if self.rfps else None)
         if self.propose:
             s["proposable_actions"] = proposable_actions(self.spec)
         why = triggers(s, self.prev) + self.write_alerts(s)
@@ -756,9 +1006,12 @@ async def run() -> None:
                     os.environ.get("STRATEGIST_PROPOSE", "0") == "1",
                     str(Path(db).parent / "macro_samples.jsonl"),
                     float(os.environ.get("STRATEGIST_LLM_MIN_GAP_S", str(LLM_MIN_GAP_S))))
+    st.last_llm = restore_last_llm(conn)  # a restart is not a reason to ask Claude again
+    wait_s = max(0.0, st.llm_every_s - (time.time() - st.last_llm))
     log_decision(conn, None, "status", f"strategist started (model {st.model}, "
                  f"{'Claude on' if st.client else 'no Claude credentials: deterministic only'}, "
-                 f"{'proposing directives' if st.propose else 'advisory only'})")
+                 f"{'proposing directives' if st.propose else 'advisory only'}"
+                 + (f", next scheduled Claude read in about {wait_s:.0f} s" if st.client and wait_s > 0 else "") + ")")
     interval = float(os.environ.get("STRATEGIST_INTERVAL_S", "60"))
     last_error = None
     while True:

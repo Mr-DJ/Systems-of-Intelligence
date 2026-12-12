@@ -13,7 +13,9 @@ even though the cookbook skeleton uses them. For the same reason only the spec's
 accepted for maths (`sqrt(x)`, not `math.sqrt(x)`); `math.pi`, `math.e`, `math.tau` stay allowed.
 """
 import ast
+import io
 import sys
+import tokenize
 from pathlib import Path
 
 FORBIDDEN_NODES = (ast.Lambda, ast.ClassDef, ast.Try, ast.With, ast.Global, ast.Nonlocal,
@@ -32,6 +34,45 @@ VM_BUILTINS = {"abs", "fabs", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan
 MATH_ATTRS = {"pi", "e", "tau"}
 KNOWN_METHODS = {"get"}  # d.get(k, default) is the only method the spec names
 
+# step(telem, mem) keys in the live server's own GET /SKILL.md section 6.2 ("Space Race v18.3", fetched at tick
+# ~2950). The v18.4 documents in spacerace-docs/ also list body_mu_m3_s2; the live server does not send it, and a
+# stand run died at T+0 on that key (issue #54). A hard read telem["k"] of a key outside this list is an error;
+# telem.get("k", default) is only a warning, because it cannot raise.
+LIVE_TELEM_KEYS = frozenset("""
+ablator_remaining_t alt_m anchor_grapple_armed anchor_required_above_ms aoa_deg apoapsis_m
+atm_pressure_pa body_g_ms2 body_id body_radius_m boulder_hazard chute_max_mass_t
+chutes_deployed closing_speed_ms cone_angle_deg convective_heat_wm2 downrange_m dyn_pressure_pa
+engine_count escape_vel_ms fairing_attached g_load gravity_ms2 heat_flux_wm2
+isp_eff_s local_g_ms2 mach mars_retro_required mass_t max_accel_ms2
+max_q_limit_pa max_rcs_accel_ms2 max_thrust_kn max_touchdown_speed_ms mean_motion_rad_s min_throttle
+nozzle_eps orbital_speed_ms pad_error_m periapsis_m phase r_m
+radiative_heat_wm2 range_m rcs_fuel_t rel_vx_ms rel_vy_ms rel_x_m
+rel_y_m rot_vel_ms single_engine_thrust_kn speed_ms stage_fuel_t stage_idx
+stopping_dist_m t target_alt_m target_orb_vel_ms terrain_slope_deg twr_local
+v_air_ms v_radial_ms v_rel_tangential_ms v_surface_ms v_tangential_ms wind_shear_ms
+""".split())
+
+# step_site(telem, mem) keys from the same live SKILL.md, section 6.3, plus inv_<commodity> and dep_<commodity>.
+LIVE_SITE_KEYS = frozenset("""
+ambient_temp_k anomaly_code auger_glaze_mm auger_motor_amps base_draw_kw battery_cap_kwh
+battery_kwh battery_pct bus_temp_k cell_voltage_v cme_eta_ticks collision_risk_pct
+coolant_loop_cmd cryocooler_kw_cmd drill_bit_temp_k drill_rpm edac_seu_count env_temp_k
+fault_stress flare_active fuel_lch4_t fuel_lh2_t fuel_lox_t full_duty_draw_kw
+gimbal_az_deg has_active_fault health heat_gen_kw heat_reject_kw heater_kw_cmd
+in_conjunction in_transit last_power_ratio last_thermal_ratio lch4_ullage_kpa lh2_ullage_kpa
+loop_a_kpa loop_b_kpa lox_ullage_kpa node_id nuclear_gen_kw orbital_debris_t
+public_beacon recipe_energy_mult recipe_streak repair_parts_needed_t sel_latched solar_dust_coat
+solar_flux solar_gen_kw stack_fouling stack_temp_k storage_cap_t storage_used_t
+tick ticks_to_lighting_change tps_integrity
+""".split())
+SITE_KEY_PREFIXES = ("inv_", "dep_")
+
+
+def _live_key(entry: str, key) -> bool:
+    if entry == "step_site":
+        return key in LIVE_SITE_KEYS or (isinstance(key, str) and key.startswith(SITE_KEY_PREFIXES))
+    return key in LIVE_TELEM_KEYS
+
 
 def lint_vm_report(path: Path, entry: str) -> tuple[list[str], list[str]]:
     """Return (errors, warnings) for one onboard script."""
@@ -42,6 +83,12 @@ def lint_vm_report(path: Path, entry: str) -> tuple[list[str], list[str]]:
     if size > MAX_BYTES:
         errs.append(f"Source is {size} B; the limit is {MAX_BYTES} B")
     tree = ast.parse(src, filename=str(path))
+    # The live server's compiler has no triple-quoted strings: a module docstring came back as
+    # "compile error: line 1: unterminated string literal" (issue #54). Use # comments instead.
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.type == tokenize.STRING and tok.string.lstrip("rRbBuUfF")[:3] in ('"""', "'''"):
+            errs.append(f"Line {tok.start[0]}: triple-quoted string (docstring) - the live VM rejects it with "
+                        "'unterminated string literal'; use # comments")
 
     entry_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == entry), None)
     if entry_fn is None:
@@ -57,6 +104,16 @@ def lint_vm_report(path: Path, entry: str) -> tuple[list[str], list[str]]:
 
     for node in ast.walk(tree):
         line = getattr(node, "lineno", "?")
+        if entry in ("step", "step_site"):
+            if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "telem"
+                    and isinstance(node.slice, ast.Constant) and not _live_key(entry, node.slice.value)):
+                errs.append(f"Line {line}: telem[{node.slice.value!r}] is not in the live server's telemetry "
+                            "(KeyError at T+0 on the stand); use telem.get(key, default) with a fallback")
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "telem" and node.args
+                    and isinstance(node.args[0], ast.Constant) and not _live_key(entry, node.args[0].value)):
+                warns.append(f"Line {line}: telem.get({node.args[0].value!r}) reads a key the live server does "
+                             "not send; the default is what the script will get")
         if isinstance(node, ast.Tuple):
             errs.append(f"Line {line}: tuple (comma expression) - the live VM rejects it with "
                         "'unexpected token Comma'; return a list and index it instead")
