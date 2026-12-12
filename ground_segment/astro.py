@@ -626,6 +626,15 @@ def shell_need_ms(lat_deg: float, min_az_deg: float, max_az_deg: float, shell: s
     return best[1]
 
 
+def great_circle_km(lat1_deg: float, lon1_deg: float, lat2_deg: float, lon2_deg: float,
+                    r_km: float = 6371.0) -> float:
+    """Surface great-circle distance (haversine), the length `earth_surface_transfer` charges per tonne-km."""
+    p1, p2 = math.radians(lat1_deg), math.radians(lat2_deg)
+    dp, dl = p2 - p1, math.radians(lon2_deg - lon1_deg)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2.0 * r_km * math.asin(min(1.0, math.sqrt(h)))
+
+
 def shell_collision_risk(catalog: dict) -> dict[str, float]:
     """collision_risk_pct per Earth shell from a /v1/catalog pull."""
     return {n["id"]: float(n["collision_risk_pct"]) for n in catalog.get("nodes", [])

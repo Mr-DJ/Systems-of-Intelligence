@@ -20,6 +20,10 @@ nodes and a porkchop search that returns the `tof_hours` to put on
 Mission plan for the control loop (1-tick windows, margin against the dv left at the stopover, mission JSON):
 
     python -m ground_segment.lambert plan sso_polar eml4_shipyard --dv-available 4.87 --after 2950
+
+Beam routes (launch site x first LEO/SSO stop x geo_ring/meo_ring/the stop itself, margin per payload):
+
+    python -m ground_segment.lambert routes --window 150
 """
 
 from __future__ import annotations
@@ -411,6 +415,270 @@ def format_plan(windows: list[Window], dv_available_ms: float, min_margin_ms: fl
     return "\n".join(lines)
 
 
+# --------------------------------------------------------------------------- beam routes (site x stop x destination)
+# Which (pad, first LEO/SSO stop, beaming shell) lets a vehicle deliver a power satellite with dv to spare.
+#   * Launch sites: the home pad; every Earth pad another company rents out (/v1/rfps `public_utilities` whose
+#     node_id is an Earth spaceport); every catalog spaceport as "build a new pad" (/docs/actions build_earth_pad:
+#     $650,000, 12 ticks to operational). A vehicle reaches another pad by earth_surface_transfer (great-circle
+#     rail/sea, $0.08 per tonne-km, 2..10 ticks) or is built there (cash builds scale by the spaceport's
+#     manufacturing_cost_mult; propellant by propellant_cost_mult).
+#   * First stops: Earth launches go to LEO/SSO nodes only (/docs/actions launch_transit), at an azimuth inside the
+#     corridor; the upper stage pays dv_plane = 2 v_orb sin(|inc_achieved - inc_target| / 2) (/docs/physics 2).
+#     astro.launch_leg picks the azimuth and returns the dv spent after the ~200 km parking orbit.
+#   * Destinations: geo_ring and meo_ring, plus the first stop itself when it is below UNSAFE_RISK_PCT now.
+#     Coupling is /docs/physics line 184; no other node has a documented coupling.
+#   * Vehicle: dv left in the parking orbit as a function of payload (table, linear). The default is Dev 2's local
+#     sim of Heavy-3S, measured ONLY from earth_andoya at azimuth -20; another site/azimuth adds the difference in
+#     rotational assist v_rot (an ESTIMATE: the sim was not run there, losses may differ).
+BEAM_COUPLING = {"geo_ring": 1.00, "meo_ring": 0.88, "sso_polar": 0.88,
+                 "leo_equatorial": 0.62, "leo_return": 0.62, "leo_freeflyer": 0.62}
+BEAM_SHELLS = ("geo_ring", "meo_ring")
+UNSAFE_RISK_PCT = 50.0
+# (payload t, dv left m/s) in a ~165x230 km orbit, Dev 2's sim, earth_andoya az -20 (BRIEF3, tick ~3080).
+HEAVY3S_DV_LEFT = ((6.8, 6330.0), (8.0, 6050.0), (9.8, 5640.0), (11.95, 5200.0))
+HEAVY3S_REF_SITE = (69.294, -20.0)  # (lat_deg, azimuth_deg) the table was measured at
+HEAVY3S_BUILD_USD, HEAVY3S_PROP_USD, HEAVY3S_DRY_T = 391_935.0, 191_000.0, 93.7
+NEW_PAD_USD, NEW_PAD_TICKS = 650_000.0, 12
+RAIL_USD_PER_T_KM, RAIL_TICKS = 0.08, (2, 10)
+BEAM_PAYLOADS_T = (6.8, 7.8, 9.8)
+
+
+def dv_left_ms(payload_t: float, table=HEAVY3S_DV_LEFT) -> float:
+    """Linear interpolation in a (payload t, dv m/s) table; linear extrapolation off either end."""
+    pts = sorted(table)
+    if len(pts) < 2:
+        raise ValueError("dv table needs two points")
+    i = 1
+    while i < len(pts) - 1 and payload_t > pts[i][0]:
+        i += 1
+    (p0, d0), (p1, d1) = pts[i - 1], pts[i]
+    return d0 + (d1 - d0) * (payload_t - p0) / (p1 - p0)
+
+
+def parse_dv_table(text: str) -> tuple[tuple[float, float], ...]:
+    """'6.8:6.33,8:6.05' (payload t : dv km/s) -> ((6.8, 6330.0), (8.0, 6050.0))."""
+    rows = []
+    for part in text.split(","):
+        p, dv = part.split(":")
+        rows.append((float(p), float(dv) * 1000.0))
+    return tuple(sorted(rows))
+
+
+def launch_sites(catalog: dict, rfps: dict | None, home_id: str) -> list[dict]:
+    """Home pad, rented Earth pads (public_utilities on an Earth spaceport) and a new-pad option per spaceport.
+
+    Only ids, numbers and enumerated fields are taken from /v1/rfps."""
+    ports = {p["id"]: p for p in catalog.get("earth_spaceports", [])}
+    if home_id not in ports:
+        raise ValueError(f"home spaceport {home_id} is not in the catalog")
+    sites = [{"site": home_id, "option": "home", "fee_usd": 0.0, "wait_ticks": 0, "assembly_id": None}]
+    for u in (rfps or {}).get("public_utilities", []) or []:
+        node, tariff = u.get("node_id"), u.get("tariff") or {}
+        if node not in ports or node == home_id or tariff.get("public_access") is False:
+            continue
+        fee = tariff.get("launch_fee_usd")
+        if fee is None:
+            fee = tariff.get("pad_fee_per_landing")
+        sites.append({"site": node, "option": "rent", "fee_usd": float(fee or 0.0),
+                      "fee_known": fee is not None, "wait_ticks": 0, "assembly_id": u.get("assembly_id")})
+    for pid in ports:
+        if pid != home_id:
+            sites.append({"site": pid, "option": "new_pad", "fee_usd": NEW_PAD_USD, "wait_ticks": NEW_PAD_TICKS,
+                          "assembly_id": None})
+    return sites
+
+
+def relocation_cost(home: dict, port: dict, payload_t: float, vehicle_dry_t: float = HEAVY3S_DRY_T,
+                    build_usd: float = HEAVY3S_BUILD_USD, prop_usd: float = HEAVY3S_PROP_USD) -> dict:
+    """Getting the vehicle to another pad: rail it there or build it there (cheaper of the two), plus the
+    propellant price difference. Assumes build_usd / prop_usd were quoted at the home spaceport's multipliers."""
+    if port["id"] == home["id"]:
+        return {"how": "-", "usd": 0.0, "km": 0.0}
+    km = astro.great_circle_km(home["lat_deg"], home["lon_deg"], port["lat_deg"], port["lon_deg"])
+    rail = RAIL_USD_PER_T_KM * km * (vehicle_dry_t + payload_t)
+    build = build_usd * (float(port.get("manufacturing_cost_mult", 1.0))
+                         / float(home.get("manufacturing_cost_mult", 1.0)) - 1.0)
+    prop = prop_usd * (float(port.get("propellant_cost_mult", 1.0))
+                       / float(home.get("propellant_cost_mult", 1.0)) - 1.0)
+    how, usd = ("rail", rail) if rail <= build else ("build there", build)
+    return {"how": how, "usd": usd + prop, "km": km, "rail_usd": rail, "build_delta_usd": build,
+            "prop_delta_usd": prop}
+
+
+def first_stops(port: dict) -> list[dict]:
+    """Every LEO/SSO node an Earth launch from `port` can enter, with the cheapest in-corridor azimuth and the dv
+    spent after the ~200 km parking orbit (raise + ascent plane change)."""
+    out = []
+    for shell in astro.LAUNCH_SHELLS:
+        leg = astro.launch_leg(port["lat_deg"], port["min_azimuth_deg"], port["max_azimuth_deg"], shell)
+        out.append({"stop": shell, "azimuth_deg": leg["azimuth_deg"], "inc_achieved_deg": leg["inc_achieved_deg"],
+                    "dv_to_stop_ms": leg["dv_need_ms"]})
+    return out
+
+
+def route_pairs(risk: dict[str, float], unsafe_pct: float = UNSAFE_RISK_PCT) -> list[tuple[str, str]]:
+    """(first stop, destination) pairs: every launch shell to each beaming shell, and to itself if below unsafe_pct."""
+    pairs = [(s, d) for s in astro.LAUNCH_SHELLS for d in BEAM_SHELLS]
+    pairs += [(s, s) for s in astro.LAUNCH_SHELLS if risk.get(s, 100.0) < unsafe_pct]
+    return pairs
+
+
+def best_transfers(eph: "astro.Ephemeris", pairs: list[tuple[str, str]], start_tick: int,
+                   n_ticks: int) -> dict[tuple[str, str], Window | None]:
+    """Cheapest 1-tick window per pair (mission_windows); staying put costs 0. None when no solution."""
+    out: dict[tuple[str, str], Window | None] = {}
+    for a, b in pairs:
+        if a == b:
+            out[(a, b)] = Window(int(start_tick), 0.0, float(start_tick), 0.0, 0.0, False, True, None, None)
+            continue
+        wins = mission_windows(eph, a, b, start_tick, n_ticks, 0.0, top=1)
+        out[(a, b)] = wins[0] if wins else None
+    return out
+
+
+def find_routes(catalog: dict, sites: list[dict], transfers: dict, home_id: str,
+                payloads=BEAM_PAYLOADS_T, table=HEAVY3S_DV_LEFT, ref_site=HEAVY3S_REF_SITE,
+                min_margin_ms: float = 300.0, unsafe_pct: float = UNSAFE_RISK_PCT) -> list[dict]:
+    """One row per (site, first stop, destination) in `transfers`. Pure.
+
+    Tier (sort order, then margin): 0 GO (margin >= min_margin for the lightest payload, stop and destination
+    below unsafe_pct), 1 THIN (0 <= margin < min_margin), 2 GO/THIN but the first stop is a debris field,
+    3 SHORT, 4 UNSAFE destination or no window."""
+    ports = {p["id"]: p for p in catalog["earth_spaceports"]}
+    home = ports[home_id]
+    risk = astro.shell_collision_risk(catalog)
+    ref_rot = astro.v_rot_ms(*ref_site)
+    light = min(payloads)
+    rows = []
+    for site in sites:
+        port = ports[site["site"]]
+        reloc = relocation_cost(home, port, max(payloads))
+        for st in first_stops(port):
+            rot = astro.v_rot_ms(port["lat_deg"], st["azimuth_deg"]) - ref_rot
+            for (a, dest), win in transfers.items():
+                if a != st["stop"]:
+                    continue
+                xfer = win.dv_total_ms if win else None
+                need = st["dv_to_stop_ms"] + (xfer if xfer is not None else math.inf)
+                avail = {p: dv_left_ms(p, table) + rot for p in payloads}
+                margin = {p: avail[p] - need for p in payloads}
+                stop_risk, dest_risk = risk.get(st["stop"]), risk.get(dest)
+                m = margin[light]
+                if win is None or dest_risk is None or dest_risk >= unsafe_pct:
+                    tier, verdict = 4, "NO WINDOW" if win is None else "UNSAFE DEST"
+                elif m < 0:
+                    tier, verdict = 3, "SHORT"
+                else:
+                    fits = [p for p in payloads if margin[p] >= 0]
+                    verdict = f"{'GO' if m >= min_margin_ms else 'THIN'} <= {max(fits):g} t"
+                    tier = 0 if m >= min_margin_ms else 1
+                    if dest != st["stop"] and (stop_risk is None or stop_risk >= unsafe_pct):
+                        tier, verdict = 2, verdict + ", debris stop"
+                extra = site["fee_usd"] + reloc["usd"]
+                wait = site["wait_ticks"] or (RAIL_TICKS[1] if site["option"] == "rent" else 0)
+                rows.append({
+                    "site": site["site"], "option": site["option"], "azimuth_deg": st["azimuth_deg"],
+                    "stop": st["stop"], "stop_risk_pct": stop_risk, "dest": dest, "dest_risk_pct": dest_risk,
+                    "coupling": BEAM_COUPLING.get(dest), "dv_to_stop_ms": st["dv_to_stop_ms"],
+                    "transfer_dv_ms": xfer, "depart_tick": win.depart_tick if win and xfer else None,
+                    "tof_hours": win.tof_hours if win and xfer else None, "rot_bonus_ms_est": rot,
+                    "dv_avail_ms": avail, "margin_ms": margin, "extra_usd": extra, "wait_ticks": wait,
+                    "reloc": reloc["how"], "tier": tier, "verdict": verdict, "feasible": tier <= 2})
+    rows.sort(key=lambda r: (r["tier"], -r["margin_ms"][light] if math.isfinite(r["margin_ms"][light]) else 0.0,
+                             r["extra_usd"]))
+    return rows
+
+
+def cheapest_go(rows: list[dict]) -> dict | None:
+    """Clean GO row (tier 0) with the lowest extra cost, then the shortest wait, then the largest margin."""
+    go = [r for r in rows if r["tier"] == 0]
+    return min(go, key=lambda r: (r["extra_usd"], r["wait_ticks"], -min(r["margin_ms"].values()))) if go else None
+
+
+def format_routes(rows: list[dict], payloads=BEAM_PAYLOADS_T) -> str:
+    def f(v, w=6, d=0):
+        return f"{v:>{w}.{d}f}" if v is not None and math.isfinite(v) else f"{'-':>{w}}"
+
+    head = (f"{'site':<26} {'opt':<7} {'az':>5} {'stop':<14} {'risk%':>5} {'dest':<14} {'risk%':>5} {'coup':>4} "
+            f"{'toStop':>6} {'xfer':>6} {'dep':>5} {'rot*':>5} "
+            + " ".join(f"{'av' + format(p, 'g'):>6}" for p in payloads) + " "
+            + " ".join(f"{'mg' + format(p, 'g'):>6}" for p in payloads)
+            + f" {'extra$':>8} {'wait':>4} {'move':<11} verdict")
+    lines = [head]
+    for r in rows:
+        lines.append(
+            f"{r['site']:<26} {r['option']:<7} {r['azimuth_deg']:>5.1f} {r['stop']:<14} {f(r['stop_risk_pct'], 5)} "
+            f"{r['dest']:<14} {f(r['dest_risk_pct'], 5)} {f(r['coupling'], 4, 2)} {f(r['dv_to_stop_ms'])} "
+            f"{f(r['transfer_dv_ms'])} {f(r['depart_tick'], 5)} {f(r['rot_bonus_ms_est'], 5)} "
+            + " ".join(f(r["dv_avail_ms"][p]) for p in payloads) + " "
+            + " ".join(f(r["margin_ms"][p]) for p in payloads)
+            + f" {f(r['extra_usd'], 8)} {r['wait_ticks']:>4} {r['reloc']:<11} {r['verdict']}")
+    return "\n".join(lines)
+
+
+def _routes_main(argv: list[str]) -> None:
+    import argparse
+    import json
+
+    ap = argparse.ArgumentParser(prog="python -m ground_segment.lambert routes",
+                                 description="Launch site x first LEO/SSO stop x beaming shell: can the vehicle "
+                                             "deliver the payload, with what margin and extra cost.")
+    ap.add_argument("--home", default="earth_andoya")
+    ap.add_argument("--after", type=int, default=0, help="first departure tick (default: the live tick)")
+    ap.add_argument("--window", type=int, default=150, help="departure ticks searched per transfer, 1-tick steps")
+    ap.add_argument("--payload", type=float, action="append", default=None, help="t (repeatable)")
+    ap.add_argument("--dv-table", default=None, help="'t:km/s,...' dv left in the parking orbit; default Heavy-3S")
+    ap.add_argument("--min-margin", type=float, default=300.0, help="m/s")
+    ap.add_argument("--top", type=int, default=6, help="rows printed per destination (home-pad rows always printed)")
+    ap.add_argument("--catalog-file", default=None, help="saved /v1/catalog instead of a live pull")
+    ap.add_argument("--rfps-file", default=None, help="saved /v1/rfps instead of a live pull")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--base-url", default="https://space-race.durableintel.com")
+    a = ap.parse_args(argv)
+    if a.catalog_file and a.rfps_file:
+        cat, rfps = (json.load(open(p)) for p in (a.catalog_file, a.rfps_file))
+    else:
+        import httpx
+
+        cat = json.load(open(a.catalog_file)) if a.catalog_file else httpx.get(f"{a.base_url}/v1/catalog",
+                                                                              timeout=30).json()
+        rfps = json.load(open(a.rfps_file)) if a.rfps_file else httpx.get(f"{a.base_url}/v1/rfps", timeout=30).json()
+    payloads = tuple(a.payload or BEAM_PAYLOADS_T)
+    table = parse_dv_table(a.dv_table) if a.dv_table else HEAVY3S_DV_LEFT
+    eph = astro.Ephemeris(cat)
+    start = max(int(cat["tick"]), a.after)
+    risk = astro.shell_collision_risk(cat)
+    sites = launch_sites(cat, rfps, a.home)
+    transfers = best_transfers(eph, route_pairs(risk), start, a.window)
+    rows = find_routes(cat, sites, transfers, a.home, payloads, table, min_margin_ms=a.min_margin)
+    if a.json:
+        print(json.dumps(rows, default=str))
+        return
+    n_rent = sum(s["option"] == "rent" for s in sites)
+    print(f"catalog tick {cat['tick']}; departures {start}..{start + a.window - 1}; {len(sites)} site options "
+          f"(home {a.home}, {n_rent} rented Earth pads in /v1/rfps public_utilities, "
+          f"{len(sites) - 1 - n_rent} new-pad options at ${NEW_PAD_USD:,.0f} / {NEW_PAD_TICKS} ticks)")
+    print("dv in m/s. toStop = raise from ~200 km + ascent plane change; xfer = best 1-tick window (plan search); "
+          "av = vehicle dv left in parking orbit incl. rot*; mg = av - toStop - xfer")
+    print(f"rot* = ESTIMATE: rotational assist vs the table's reference site (lat {HEAVY3S_REF_SITE[0]}, az "
+          f"{HEAVY3S_REF_SITE[1]}); the vehicle table was measured only there")
+    for dest in BEAM_SHELLS + tuple(s for s in astro.LAUNCH_SHELLS if (s, s) in transfers):
+        group = [r for r in rows if r["dest"] == dest]
+        shown = group[: a.top] + [r for r in group[a.top:] if r["site"] == a.home]
+        print(f"\n== destination {dest} (coupling {BEAM_COUPLING.get(dest)}, "
+              f"risk now {risk.get(dest, float('nan')):.1f}%): "
+              f"{sum(r['tier'] == 0 for r in group)} clean GO of {len(group)}; best {a.top} + home-pad rows")
+        print(format_routes(shown, payloads))
+        cheap = cheapest_go(group)
+        if cheap:
+            print(f"cheapest clean GO: {cheap['site']} ({cheap['option']}) -> {cheap['stop']} -> {dest}, "
+                  f"extra ${cheap['extra_usd']:,.0f}, wait {cheap['wait_ticks']} ticks, margin "
+                  + ", ".join(f"{p:g} t {cheap['margin_ms'][p]:+.0f}" for p in payloads) + " m/s")
+    ok = [r for r in rows if r["tier"] == 0]
+    print(f"{len(ok)} clean GO routes, {sum(r['feasible'] for r in rows)} feasible incl. thin/debris-stop, "
+          f"of {len(rows)}")
+
+
 def _plan_main(argv: list[str]) -> None:
     import argparse
     import json
@@ -476,6 +744,8 @@ def _main(argv: list[str] | None = None) -> None:
     argv = list(argv if argv is not None else __import__("sys").argv[1:])
     if argv[:1] == ["plan"]:
         return _plan_main(argv[1:])
+    if argv[:1] == ["routes"]:
+        return _routes_main(argv[1:])
     a = ap.parse_args(argv)
     # Always a fresh public catalog pull: its `tick` is the live tick, so windows never start in the past.
     cat = httpx.get(f"{a.base_url}/v1/catalog", timeout=30).json()
