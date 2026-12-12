@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -199,6 +200,74 @@ class DirectivePolicy:
             conn.execute("INSERT INTO decisions (tick, actor, kind, ref, message) VALUES (?,?,?,?,?)",
                          (tick, "governor", kind, f"directive-{did}", verdict))
         log("directive", id=did, status=status, verdict=verdict)
+
+
+# ---------------------------------------------------------------- standing orders (off until a person sets them)
+
+# A standing order fires again only once its last batch is certainly over: the receipt timeout, plus the
+# quarantine that follows a timeout.
+STANDING_EVERY_TICKS = dispatcher.RECEIPT_TIMEOUT_TICKS + dispatcher.QUARANTINE_TICKS
+
+
+def _env_number(name: str) -> float | None:
+    """A non-negative number from the environment; None when it is unset or not a usable number."""
+    try:
+        value = float(os.environ.get(name, "").strip())
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _number(value) -> float:
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return float(value) if ok else 0.0
+
+
+class StandingPolicy:
+    """Two orders that keep running while nobody is watching. Each is off until a person sets its number in
+    the environment: the code chooses no amount and no threshold.
+
+    REPAY_KEEP_CASH_USD=<n>  while there is credit debt and cash is above n, repay min(debt, cash - n).
+                             Debt costs 0.015% a tick and counts against NEV; cash sitting idle earns nothing.
+    REPAIR_BELOW_HEALTH=<h>  every off-Earth craft that is not in transit and has health under h gets a
+                             repair_assembly. Off Earth a repair takes structural_parts at the node and no
+                             cash; craft on Earth are left alone, because a pad repair is charged in cash.
+
+    Do not switch these on while another sender is spending the same cash on a flight.
+    """
+
+    def __init__(self):
+        self._last: dict[str, int] = {}  # step -> tick it last fired, for a dry run (which records nothing)
+
+    def decide(self, snapshot: dict, conn: sqlite3.Connection) -> list[Intent]:
+        tick, intents = snapshot["tick"], []
+        keep, worn_below = _env_number("REPAY_KEEP_CASH_USD"), _env_number("REPAIR_BELOW_HEALTH")
+        if keep is not None and self._due(conn, "repay", tick):
+            amount = math.floor(min(_number(snapshot.get("credit_debt")), _number(snapshot.get("cash")) - keep))
+            if amount >= 1:
+                intents.append(self._fire("repay", tick, [{"kind": "repay_credit", "amount": float(amount)}]))
+        if worn_below is not None and self._due(conn, "repair", tick):
+            worn = [a["assembly_id"] for a in snapshot.get("assemblies") or []
+                    if isinstance(a, dict) and isinstance(a.get("assembly_id"), str) and not a.get("in_transit")
+                    and isinstance(a.get("node_id"), str) and a["node_id"] and not a["node_id"].startswith("earth")
+                    and isinstance(a.get("health"), (int, float)) and not isinstance(a.get("health"), bool)
+                    and a["health"] < worn_below]
+            if worn:
+                intents.append(self._fire("repair", tick, [{"kind": "repair_assembly", "assembly_id": a}
+                                                           for a in sorted(worn)[:dispatcher.MAX_ACTIONS]]))
+        return intents
+
+    def on_resolved(self, resolved: dispatcher.Resolved, conn: sqlite3.Connection) -> None:
+        pass  # a failed batch is already alerted by tick_once; the order simply tries again when it is due
+
+    def _due(self, conn: sqlite3.Connection, step: str, tick: int) -> bool:
+        row = conn.execute("SELECT MAX(tick) FROM actions_sent WHERE mission = 'standing' AND step = ?", (step,)).fetchone()
+        last = max((t for t in (row[0], self._last.get(step)) if t is not None), default=None)
+        return last is None or tick < last or tick - last >= STANDING_EVERY_TICKS  # tick < last: the clock restarted
+
+    def _fire(self, step: str, tick: int, actions: list[dict]) -> Intent:
+        self._last[step] = tick
+        return Intent("standing", step, actions)
 
 
 class Policies:
@@ -409,7 +478,7 @@ async def run(policy=None, *, armed: bool | None = None) -> None:
     spec = dispatcher.load_spec()
     client = Client.from_env() if armed else None  # dry-run needs no token and never touches the network
     log("started", armed=armed, action_kinds=len(spec["actions"]))
-    loops = [_tick_loop(conn, spec, policy or Policies(MissionPolicy(), DirectivePolicy(spec, armed)), armed)]
+    loops = [_tick_loop(conn, spec, policy or Policies(MissionPolicy(), DirectivePolicy(spec, armed), StandingPolicy()), armed)]
     if client:
         loops.append(_send_loop(conn, client))
     tasks = [asyncio.ensure_future(loop) for loop in loops]
