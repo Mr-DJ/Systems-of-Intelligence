@@ -55,10 +55,10 @@ def test_same_seq_in_new_epoch_is_a_different_packet(db):
 
 
 def test_packet_and_cursor_share_one_transaction(db):
-    """If storing the packet fails, the cursor must not move past it."""
+    """If storing the raw packet fails, the cursor must not move past it."""
     persist_packet(db, 1, pkt(1))
     with pytest.raises(Exception):
-        persist_packet(db, 1, {"seq": 2, "tick": 2, "kind": "flight_playback", "data": {"outcome": "x"}})  # no id
+        persist_packet(db, 1, {"seq": None, "tick": 2, "kind": "telemetry_pulse", "data": {}})  # violates NOT NULL
     assert cursor(db) == (1, 1)
     assert [r[1] for r in packets(db)] == [1]
 
@@ -70,12 +70,11 @@ def test_late_old_packet_does_not_move_cursor_backwards(db):
     assert cursor(db) == (1, 5)
 
 
-@pytest.mark.xfail(strict=True, reason="BUG for Dev 1: one malformed flight_playback (no 'id') raises, the "
-                   "reconnect resumes before it and hits it again, so the recorder stalls on it forever.")
 def test_malformed_derived_packet_does_not_block_the_stream(db):
     persist_packet(db, 1, {"seq": 1, "tick": 1, "kind": "flight_playback", "data": {"outcome": "x"}})
     persist_packet(db, 1, pkt(2))
-    assert [r[1] for r in packets(db)] == [1, 2]
+    assert [r[1] for r in packets(db)] == [1, 2]  # raw packet kept (issue #11, fixed in #15)
+    assert cursor(db) == (1, 2)
 
 
 def test_flight_playback_fills_flight_logs(db):
