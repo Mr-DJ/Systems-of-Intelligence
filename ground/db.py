@@ -26,6 +26,23 @@ CREATE TABLE IF NOT EXISTS receipts (stream_epoch INTEGER, seq INTEGER, tick INT
 CREATE TABLE IF NOT EXISTS pulses (tick INTEGER PRIMARY KEY, cash REAL, credit_debt REAL, clearance TEXT, wind REAL, data TEXT);
 CREATE TABLE IF NOT EXISTS hitl_runs (at REAL DEFAULT (strftime('%s','now')), program TEXT, request TEXT, response TEXT);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS proposals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at REAL DEFAULT (strftime('%s','now')),
+  source TEXT,            -- 'mission:<name>' (deterministic) or 'agent:<name>' (Claude)
+  mission TEXT, step TEXT,
+  title TEXT, reasoning TEXT,
+  actions TEXT,           -- JSON list of action dicts
+  idem_key TEXT UNIQUE,
+  status TEXT DEFAULT 'pending',   -- pending|approved|rejected|executing|done|failed
+  verdict TEXT,           -- governor reason
+  after_seq INTEGER, executed_at REAL, finished_at REAL,
+  result TEXT             -- JSON receipts
+);
+CREATE INDEX IF NOT EXISTS idx_prop_status ON proposals(status, id);
+CREATE TABLE IF NOT EXISTS missions (name TEXT PRIMARY KEY, phase TEXT, state TEXT, updated_at REAL);
+CREATE TABLE IF NOT EXISTS decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL DEFAULT (strftime('%s','now')),
+  tick INTEGER, actor TEXT, kind TEXT, message TEXT, proposal_id INTEGER);
 """
 
 
@@ -92,6 +109,47 @@ class DB:
     def kv_set(self, k, v):
         with self.lock:
             self.conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (k, json.dumps(v)))
+
+    # ---- proposals ----
+    def propose(self, source, title, reasoning, actions, idem_key, mission=None, step=None):
+        """Insert a proposal; returns its id (existing id if idem_key already proposed)."""
+        with self.lock:
+            row = self.conn.execute("SELECT id FROM proposals WHERE idem_key=?", (idem_key,)).fetchone()
+            if row:
+                return row[0], False
+            cur = self.conn.execute(
+                "INSERT INTO proposals(source, mission, step, title, reasoning, actions, idem_key) VALUES (?,?,?,?,?,?,?)",
+                (source, mission, step, title, reasoning, json.dumps(actions), idem_key))
+            return cur.lastrowid, True
+
+    def proposal(self, pid):
+        self.conn.row_factory = sqlite3.Row
+        try:
+            r = self.conn.execute("SELECT * FROM proposals WHERE id=?", (pid,)).fetchone()
+            return dict(r) if r else None
+        finally:
+            self.conn.row_factory = None
+
+    def proposals(self, status=None, limit=50):
+        self.conn.row_factory = sqlite3.Row
+        try:
+            if status:
+                rows = self.conn.execute("SELECT * FROM proposals WHERE status=? ORDER BY id LIMIT ?", (status, limit))
+            else:
+                rows = self.conn.execute("SELECT * FROM proposals ORDER BY id DESC LIMIT ?", (limit,))
+            return [dict(r) for r in rows.fetchall()]
+        finally:
+            self.conn.row_factory = None
+
+    def update_proposal(self, pid, **fields):
+        cols = ", ".join(f"{k}=?" for k in fields)
+        with self.lock:
+            self.conn.execute(f"UPDATE proposals SET {cols} WHERE id=?", (*fields.values(), pid))
+
+    def decision(self, actor, kind, message, proposal_id=None, tick=None):
+        with self.lock:
+            self.conn.execute("INSERT INTO decisions(tick, actor, kind, message, proposal_id) VALUES (?,?,?,?,?)",
+                              (tick, actor, kind, message, proposal_id))
 
     def latest_pulse(self):
         row = self.conn.execute("SELECT data FROM pulses ORDER BY tick DESC LIMIT 1").fetchone()
