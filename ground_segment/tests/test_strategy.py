@@ -20,5 +20,6 @@ def test_comms_and_cryo():
     assert zbo_power_kw(1.0, "lh2", 300) == pytest.approx(1 / (0.28 * 20.3 / 279.7))
 
 
-def test_reference_lifter_has_orbital_dv():
+def test_reference_lifter_ideal_dv():
+    """Ideal vacuum dv only (no losses): a sanity bound, not proof the vehicle reaches orbit."""
     assert sum(REFERENCE_LIFTER.dv_budget_ms(payload_t=2.0)) > 9_000

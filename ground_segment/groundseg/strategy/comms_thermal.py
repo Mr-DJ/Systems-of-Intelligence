@@ -88,5 +88,5 @@ def power_thermal_budget(modules: dict[str, int], catalog_modules: list[dict], s
         "heat_kw": heat, "reject_kw": rej, "thermal_margin_kw": rej - heat,
         "storage_kwh": store, "eclipse_energy_needed_kwh": draw * eclipse_h,
         "mass_t": mass, "import_cost_usd": cost,
-        "ok": gen >= draw and rej >= heat,
+        "ok": gen >= draw and rej >= heat and store >= draw * eclipse_h,
     }

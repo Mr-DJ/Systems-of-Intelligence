@@ -86,7 +86,8 @@ class Vehicle:
     meta: dict = field(default_factory=dict)
 
     def dv_budget_ms(self, payload_t: float = 0.0) -> list[float]:
-        """Ideal vacuum dv per stage (rocket equation)."""
+        """IDEAL vacuum dv per stage (rocket equation): an upper bound with no gravity/drag/steering losses.
+        Not a go/no-go for orbit; use the RK4 twin or the flight stand for that."""
         out = []
         for i, s in enumerate(self.stages):
             above = sum(x.dry_t + x.propellant_mass_t for x in self.stages[i + 1:]) + self.extra_dry_t + payload_t
@@ -129,20 +130,23 @@ class Vehicle:
                 "reusable": s.get("reusable", False),
                 "dry_mass_t": s.get("dry_mass_t") or 0.0,
             })
+        for s in norm_stages:
+            if not s["propellant"] or s["propellant_mass_t"] is None or s["thrust_per_engine_kn"] is None:
+                raise ValueError(f"blueprint stage {s['name']} lacks propellant, propellant mass or thrust: {s}")
         return Vehicle.from_specs(bp.get("name") or bp.get("id") or "blueprint", norm_stages,
                                   bp.get("fairing"), bp.get("heatshield"),
                                   float(bp.get("extra_dry_t") or bp.get("payload_dry_t") or 0.0))
 
 
-# A plausible starter-class two-stage kerolox lifter used for offline twin tests until the real
-# bp_starter_lifter_mk1 spec is pulled from /v1/company/telemetry.
+# Our Starter Lifter Mk-I (bp_starter_lifter_mk1, from the live catalog): methalox S1, hydrolox S2, no RP-1.
+# Fairing mass is not in the catalog; 1.7 t is an estimate.
 REFERENCE_LIFTER = Vehicle.from_specs(
-    "reference-2stage-kerolox",
+    "starter-lifter-mk1",
     [
-        {"name": "S1", "propellant": "kerolox", "propellant_mass_t": 320.0, "engine_count": 9,
-         "thrust_per_engine_kn": 900.0, "nozzle_expansion_ratio": 16.0},
-        {"name": "S2", "propellant": "kerolox", "propellant_mass_t": 75.0, "engine_count": 1,
-         "thrust_per_engine_kn": 950.0, "nozzle_expansion_ratio": 80.0},
+        {"name": "S1", "propellant": "methalox", "propellant_mass_t": 410.0, "engine_count": 9,
+         "thrust_per_engine_kn": 890.0, "nozzle_expansion_ratio": 16.0},
+        {"name": "S2", "propellant": "hydrolox", "propellant_mass_t": 110.0, "engine_count": 2,
+         "thrust_per_engine_kn": 580.0, "nozzle_expansion_ratio": 78.0},
     ],
-    fairing={"diameter_m": 4.6, "length_m": 11.0, "mass_t": 1.7},
+    fairing={"diameter_m": 4.8, "length_m": 12.5, "mass_t": 1.7},
 )
