@@ -54,3 +54,11 @@ def test_site_is_enabled_again_once_the_flare_is_over():
     step_site(dict(HEALTHY, flare_active=True), mem)
     cmd = step_site(dict(HEALTHY), mem)
     assert cmd["enabled"] == True and cmd["duty_cycle"] == 1.0  # noqa: E712
+
+
+def test_site_survives_missing_or_null_telemetry():
+    """battery_pct / bus_temp_k were bracket reads; a missing key faults the program on the server."""
+    step_site = load_entry(SITE, "step_site")
+    for telem in ({}, {"battery_pct": None, "bus_temp_k": None}):
+        cmd = step_site(dict(telem), {})
+        assert cmd["duty_cycle"] == 1.0 and cmd["heater_kw"] == 0.0 and cmd["enabled"] == True  # noqa: E712

@@ -13,7 +13,10 @@ def step_site(telem, mem):
     cmd = {}
 
     # Power: shed industrial duty cycle as the battery drains.
-    battery = telem["battery_pct"]
+    # Every key is read with a default: a missing key would fault the program on the server.
+    battery = telem.get("battery_pct", 1.0)
+    if battery == None:
+        battery = 1.0
     if battery < 0.30:
         cmd["duty_cycle"] = 0.0
     elif battery < 0.60:
@@ -22,7 +25,9 @@ def step_site(telem, mem):
         cmd["duty_cycle"] = 1.0
 
     # Thermal: keep the bus alive through eclipse / lunar night.
-    bus = telem["bus_temp_k"]
+    bus = telem.get("bus_temp_k", 290.0)
+    if bus == None:
+        bus = 290.0
     if bus < 200.0:
         cmd["heater_kw"] = 40.0
     elif bus > 360.0:
