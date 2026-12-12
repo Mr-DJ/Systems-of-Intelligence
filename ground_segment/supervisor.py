@@ -71,6 +71,8 @@ def status() -> dict:
             out["cash_trend"] = cash_trend(conn.execute(
                 "SELECT tick, json_extract(payload_json, '$.cash') FROM stream_packets WHERE kind='telemetry_pulse' "
                 "AND stream_epoch = ? ORDER BY seq DESC LIMIT ?", (row[0], TREND_PULSES)).fetchall())
+        from ground_segment import observer
+        out["observer"] = observer.summary(conn)
         out["recent_stand_runs"] = [dict(zip(("run_id", "tick", "program_id", "source_sha256", "payload_t", "outcome",
                                                "diagnostic"), r)) for r in conn.execute(
             "SELECT run_id, tick, program_id, substr(source_sha256, 1, 16), payload_t, outcome, "
@@ -214,6 +216,8 @@ async def main() -> None:
     print(json.dumps({"event": "status_server", "port": port}), flush=True)
 
     tasks = [asyncio.create_task(poll_whoami())]  # not a service: it must not affect "healthy"
+    from ground_segment import observer
+    tasks.append(asyncio.create_task(observer.run()))  # public market and leaderboard samples; not a service either
     for mod_name, entry in SERVICE_ENTRYPOINTS:
         try:
             mod = importlib.import_module(f"ground_segment.{mod_name}")

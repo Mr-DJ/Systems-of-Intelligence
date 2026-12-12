@@ -87,3 +87,26 @@ CREATE TABLE IF NOT EXISTS stand_runs (
     request_json TEXT NOT NULL, response_json TEXT NOT NULL  -- response without the per-step telemetry lists
 );
 CREATE INDEX IF NOT EXISTS idx_stand_runs_source ON stand_runs (source_sha256);
+
+-- Public-data samples (ground_segment/observer.py). Every row comes from a free public GET with no token:
+-- what the other teams and the markets are doing, recorded on a timer so trends are measured, not guessed.
+CREATE TABLE IF NOT EXISTS market_samples (
+    tick INTEGER NOT NULL, sector TEXT NOT NULL, supply REAL, capacity REAL, price REAL, base_price REAL,
+    sampled_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (tick, sector)
+);
+-- The public leaderboard masks most columns (cash and revenue read 0 for everyone); these are the ones it shows.
+CREATE TABLE IF NOT EXISTS leaderboard_samples (
+    tick INTEGER NOT NULL, company_id TEXT NOT NULL, name TEXT, rank INTEGER, nev REAL, off_earth_assets REAL,
+    utility_revenue REAL, contracts_completed INTEGER, rfp_wins INTEGER, booster_recoveries INTEGER,
+    PRIMARY KEY (tick, company_id)
+);
+CREATE INDEX IF NOT EXISTS idx_leaderboard_company ON leaderboard_samples (company_id, tick);
+CREATE TABLE IF NOT EXISTS shell_risk_samples (
+    tick INTEGER NOT NULL, node_id TEXT NOT NULL, collision_risk_pct REAL, orbital_debris_t REAL,
+    PRIMARY KEY (tick, node_id)
+);
+-- Listings and RFPs, stored whole and only when their content changes (sha256 of the payload without its tick).
+CREATE TABLE IF NOT EXISTS public_snapshots (
+    endpoint TEXT NOT NULL, sha256 TEXT NOT NULL, tick INTEGER, payload_json TEXT NOT NULL,
+    sampled_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (endpoint, sha256)
+);
