@@ -1,5 +1,18 @@
 {
   "enabledPlugins": {
     "mattpocock-skills@claude-plugins-official": true
+  },
+  "permissions": {
+    "deny": [
+      "mcp__spacerace__get_company_state",
+      "mcp__spacerace__get_company_telemetry",
+      "mcp__spacerace__run_flight_qualification",
+      "mcp__spacerace__run_flight_test",
+      "mcp__spacerace__run_autonomy_qualification",
+      "mcp__spacerace__test_site_autonomy",
+      "mcp__spacerace__run_autonomy_test",
+      "mcp__spacerace__submit_actions",
+      "mcp__spacerace__submit_company_actions"
+    ]
   }
 }
