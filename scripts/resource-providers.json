@@ -1,0 +1,19 @@
+[
+  "Microsoft.App",
+  "Microsoft.ContainerRegistry",
+  "Microsoft.DBforPostgreSQL",
+  "Microsoft.DocumentDB",
+  "Microsoft.Storage",
+  "Microsoft.OperationalInsights",
+  "Microsoft.Compute",
+  "Microsoft.Network",
+  "Microsoft.Kubernetes",
+  "Microsoft.CognitiveServices",
+  "Microsoft.ContainerService",
+  "Microsoft.ManagedIdentity",
+  "Microsoft.Insights",
+  "Microsoft.Monitor",
+  "Microsoft.AlertsManagement",
+  "Microsoft.OperationsManagement",
+  "Microsoft.PolicyInsights"
+]
