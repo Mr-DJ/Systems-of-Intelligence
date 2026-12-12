@@ -109,6 +109,7 @@ def test_a_failed_receipt_fails_the_batch(db, spec, stream):
 
 
 def test_missing_receipts_time_out(db, spec, stream):
+    stream.pulse(10)
     d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY, REFUEL], spec))
     d.next_to_send(db)
     d.mark_sent(db, "m:fuel:10", 200, {})
@@ -136,3 +137,185 @@ def test_a_refused_batch_is_failed_and_does_not_block_the_next(db, spec):
     d.mark_sent(db, "m:fuel:10", 400, {"error": "bad request"})
     assert db.execute("SELECT outcome FROM actions_sent WHERE idempotency_key='m:fuel:10'").fetchone()[0] == "failed"
     assert d.next_to_send(db)["key"] == "m:launch:11"
+
+
+def test_the_timeout_runs_from_the_send_not_from_the_decision(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))   # decided at tick 10
+    d.next_to_send(db)
+    stream.pulse(30)                                              # held back; the POST lands at tick 30
+    d.mark_sent(db, "m:fuel:10", 200, {})
+    assert d.reconcile(db, 31) == []
+    stream.receipt(31)
+    assert [r.outcome for r in d.reconcile(db, 31)] == ["done"]
+
+
+def test_a_sent_batch_still_times_out_when_no_receipt_comes(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    stream.pulse(30)
+    d.mark_sent(db, "m:fuel:10", 200, {})
+    assert d.reconcile(db, 30 + d.RECEIPT_TIMEOUT_TICKS - 1) == []
+    assert [r.outcome for r in d.reconcile(db, 30 + d.RECEIPT_TIMEOUT_TICKS)] == ["timeout"]
+
+
+def test_a_store_and_forward_receipt_keeps_the_batch_open_until_it_executes(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "deploy", 10, [REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:deploy:10", 200, {})
+    stream.receipt(11, summary="QUEUED FOR PASS (qcmd-36974)", created_id="qcmd-36974", command_id="qcmd-36974",
+                   execute_tick=16)
+    assert d.reconcile(db, 17) == []                              # the tick passing is not a result
+    assert d.next_to_send(db) is None                             # nothing else goes out meanwhile
+    stream.receipt(16, created_id="asm-36975")                    # the execution receipt: no command id
+    (res,) = d.reconcile(db, 17)
+    assert res.outcome == "done" and res.receipts[0]["queued"] is True
+    assert res.receipts[0]["created_id"] == "asm-36975"           # the real id, never the qcmd-* one
+    assert res.receipts[0]["command_id"] == "qcmd-36974"
+
+
+def test_a_queued_command_that_fails_when_it_runs_fails_the_batch(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "deploy", 10, [REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:deploy:10", 200, {})
+    stream.receipt(11, summary="QUEUED FOR PASS (qcmd-1)", created_id="qcmd-1", command_id="qcmd-1", execute_tick=20)
+    stream.receipt(20, ok=False, summary="unknown assembly 'asm-1'")
+    (res,) = d.reconcile(db, 21)
+    assert res.outcome == "failed" and res.receipts[0]["created_id"] is None
+
+
+def test_a_queued_command_with_no_execution_receipt_ends_as_unknown(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "deploy", 10, [REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:deploy:10", 200, {})
+    stream.receipt(11, summary="QUEUED FOR PASS (qcmd-1)", created_id="qcmd-1", command_id="qcmd-1", execute_tick=20)
+    assert d.reconcile(db, 20 + d.RECEIPT_TIMEOUT_TICKS - 1) == []
+    assert [r.outcome for r in d.reconcile(db, 20 + d.RECEIPT_TIMEOUT_TICKS)] == ["timeout"]
+
+
+def test_an_ok_receipt_about_something_else_is_skipped_not_counted(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY, REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {"queued": 2})
+    stream.receipt(11, summary="bought 414.07t lox at earth_andoya for $55071 ($133/t)")
+    stream.receipt(11, summary="bought 5.00t lh2 at earth_andoya for $2775 ($555/t)")   # a console click
+    assert d.reconcile(db, 11) == []
+    stream.receipt(11, summary="refueled asm-1 at earth_andoya: onboard now 414.07t total")
+    (res,) = d.reconcile(db, 11)
+    assert res.outcome == "done" and "refueled asm-1" in res.receipts[1]["summary"]
+
+
+def test_a_batch_the_server_only_partly_queued_is_failed_without_waiting(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY, REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {"queued": 0, "deduplicated": False})
+    assert db.execute("SELECT outcome FROM actions_sent").fetchone()[0] == "failed"
+    stream.receipt(11)
+    assert d.reconcile(db, 11) == []
+
+
+def test_the_committed_schema_copy_is_used_when_the_download_is_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(d, "SCHEMA_PATH", tmp_path / "missing.json")
+    spec = d.load_spec()
+    assert len(spec["actions"]) == 48 and "lox" in spec["enums"]["commodities"]
+
+
+def test_receipts_from_an_older_stream_epoch_are_not_matched(db, spec, stream):
+    stream.cursor(50)
+    stream.receipt(9), stream.receipt(9)                          # epoch 0, seq 51 and 52
+    stream.new_epoch()                                            # server restart: seq starts again
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {})
+    assert d.reconcile(db, 11) == []
+    stream.receipt(11, summary="bought 414.07t lox at earth_andoya (new epoch)")
+    (res,) = d.reconcile(db, 11)
+    assert "new epoch" in res.receipts[0]["summary"]
+
+
+def test_an_unsent_batch_that_got_too_old_is_dropped_and_never_sent(db, spec):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    assert d.reconcile(db, 10 + d.STALE_TICKS - 1) == []
+    (res,) = d.reconcile(db, 10 + d.STALE_TICKS)
+    assert res.outcome == "stale" and d.next_to_send(db) is None
+
+
+def test_a_batch_that_was_already_attempted_is_not_dropped_as_stale(db, spec):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)                       # it may have reached the server: keep resending the same key
+    assert d.reconcile(db, 500) == []
+    assert d.next_to_send(db)["key"] == "m:fuel:10"
+
+
+def test_after_a_timeout_nothing_is_sent_until_late_receipts_can_no_longer_arrive(db, spec, stream):
+    stream.pulse(10)
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {})
+    timeout_tick = 10 + d.RECEIPT_TIMEOUT_TICKS
+    stream.pulse(timeout_tick)
+    assert [r.outcome for r in d.reconcile(db, timeout_tick)] == ["timeout"]
+    d.enqueue(db, d.build_batch("n", "sell", timeout_tick, [BUY], spec))
+    assert d.next_to_send(db) is None
+    stream.receipt(timeout_tick + 1, summary="late receipt of the timed-out buy")
+    stream.pulse(timeout_tick + d.QUARANTINE_TICKS)
+    d.enqueue(db, d.build_batch("n", "sell2", timeout_tick + d.QUARANTINE_TICKS, [BUY], spec))
+    job = d.next_to_send(db)
+    assert job is not None
+    d.mark_sent(db, job["key"], 200, {})
+    assert d.reconcile(db, timeout_tick + d.QUARANTINE_TICKS) == []   # the late receipt is not credited to it
+    assert db.execute("SELECT outcome FROM actions_sent WHERE idempotency_key = ?", (job["key"],)).fetchone()[0] is None
+
+
+def test_the_same_mission_step_is_not_recorded_twice_while_unresolved(db, spec):
+    assert d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec)) is True
+    assert d.enqueue(db, d.build_batch("m", "fuel", 11, [BUY], spec)) is False
+    assert db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 1
+
+
+def test_null_is_accepted_for_optional_fields_and_company_ids_are_strings():
+    spec = {"actions": {"send_comms": {"required": ["topic", "body"], "fields": {
+        "topic": "string", "body": "string", "recipient_id": "CompanyId | null (null broadcasts publicly)"}}}, "enums": {}}
+    base = {"kind": "send_comms", "topic": "t", "body": "b"}
+    assert d.validate_action({**base, "recipient_id": "co-123"}, spec) == []
+    assert d.validate_action({**base, "recipient_id": None}, spec) == []
+    assert d.validate_action({**base, "recipient_id": 5}, spec)
+    assert d.validate_action({**base, "topic": None}, spec)
+
+
+def test_every_action_kind_in_the_live_schema_has_a_parseable_shape():
+    if not d.SCHEMA_PATH.exists():
+        pytest.skip("spacerace-docs/schema.json not downloaded")
+    spec = d.load_spec()
+    assert d.validate_action({"kind": "send_comms", "topic": "t", "body": "b", "recipient_id": "co-1"}, spec) == []
+    for kind, shape in spec["actions"].items():
+        for name, type_str in shape["fields"].items():
+            assert d._type_error(None, type_str, spec["enums"]) != "crash", (kind, name)
+
+
+def test_a_deduplicated_batch_does_not_claim_a_later_receipt_from_someone_else(db, spec, stream):
+    stream.pulse(10)
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {"queued": 0, "deduplicated": True})
+    stream.receipt(10 + d.DEDUP_RECEIPT_TICKS + 1, summary="console: spot_trade lh2")
+    assert d.reconcile(db, 10 + d.DEDUP_RECEIPT_TICKS + 1) == []
+    (res,) = d.reconcile(db, 10 + d.RECEIPT_TIMEOUT_TICKS)
+    assert res.outcome == "timeout" and res.receipts == ()
+
+
+def test_a_retry_that_comes_back_deduplicated_still_gets_its_own_receipt(db, spec, stream):
+    stream.pulse(10)
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {"queued": 0, "deduplicated": True})   # first POST landed, its answer was lost
+    stream.receipt(11, summary="Bought 414 t lox")
+    assert [r.outcome for r in d.reconcile(db, 11)] == ["done"]
+
+
+def test_a_receipt_older_than_the_send_is_not_counted_when_the_ingestor_lags(db, spec, stream):
+    stream.pulse(20)
+    d.enqueue(db, d.build_batch("m", "fuel", 20, [BUY], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:20", 200, {"queued": 1})
+    stream.receipt(19, summary="someone else's, written late")
+    assert d.reconcile(db, 21) == []

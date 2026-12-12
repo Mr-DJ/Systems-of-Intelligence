@@ -79,3 +79,25 @@ def test_a_400_from_the_server_fails_the_batch_with_an_alert(db, spec):
     asyncio.run(daemon.send_once(db, client(lambda req: httpx.Response(400, json={"error": "bad"}))))
     assert db.execute("SELECT http_status, outcome FROM actions_sent").fetchone()[:] == (400, "failed")
     assert db.execute("SELECT COUNT(*) FROM decisions WHERE kind='alert'").fetchone()[0] == 1
+
+
+def test_a_500_is_not_written_off_because_the_server_may_have_queued_it(db, spec):
+    daemon.tick_once(db, spec, OneShot(), {"tick": 10}, armed=True)
+    assert asyncio.run(daemon.send_once(db, client(lambda req: httpx.Response(500)))) is None
+    assert db.execute("SELECT http_status, outcome FROM actions_sent").fetchone()[:] == (None, None)
+
+
+def test_dry_run_starts_without_a_token(monkeypatch, tmp_path):
+    monkeypatch.setenv("SPACERACE_API_TOKEN", "")
+    monkeypatch.setenv("SPACERACE_API_URL", "")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "t.db"))
+    monkeypatch.setattr(daemon, "load_env", lambda: None)
+    monkeypatch.setattr(daemon.dispatcher, "load_spec", lambda: {"actions": {}, "enums": {}})
+
+    async def go():
+        try:
+            await asyncio.wait_for(daemon.run(daemon.NoopPolicy(), armed=False), timeout=0.3)
+        except asyncio.TimeoutError:
+            return "still running"
+
+    assert asyncio.run(go()) == "still running"
