@@ -466,3 +466,22 @@ def test_a_two_leg_mission_sends_the_onward_burn_through_the_daemon(db, stream):
     assert json.loads(ground.posted[0])["actions"] == [
         {"kind": "launch_transit", "assembly_id": "asm-1", "destination_node": "eml4_shipyard",
          "tof_hours": 96.0, "transfer_mode": "hohmann"}]
+
+
+def test_a_two_leg_launch_waits_until_the_onward_burn_is_approved_too():
+    assert next_step(two_leg("AWAITING_WEATHER", approved=["launch"]), snap()) is None
+    assert next_step(two_leg("AWAITING_WEATHER", approved=["launch", "onward"]), snap()).name == "launch"
+
+
+def test_a_two_leg_launch_can_accept_waiting_at_the_stopover_explicitly():
+    step = next_step(two_leg("AWAITING_WEATHER", approved=["launch"], stopover_wait_ok=True), snap())
+    assert step.name == "launch"
+
+
+def test_a_hold_at_the_stopover_raises_an_alert(db):
+    ms.save(db, two_leg("AT_STOPOVER", approved=["onward"]))
+    resolved = dispatcher.Resolved("m1:onward:110", "m1", "onward", "timeout", ())
+    MissionPolicy().on_resolved(resolved, db)
+    assert ms.load(db, "m1").state == "HOLD"
+    alerts = [r[0] for r in db.execute("SELECT message FROM decisions WHERE kind = 'alert'")]
+    assert any("stopover sso_polar" in a for a in alerts)

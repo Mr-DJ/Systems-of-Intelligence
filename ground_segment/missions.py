@@ -24,7 +24,8 @@ Mission data (JSON):
   kits        ["kit-..."]                                     carried on the launch, optional
   tof_hours, transfer_mode                                    passed to launch_transit when set
   onward      {"destination_node", "tof_hours", "transfer_mode"?, "assembly_id"?}
-              second leg: `destination_node` above is then a stopover, and this transfer is sent from it
+              second leg: `destination_node` above is then a stopover, and this transfer is sent from it.
+              The launch then also waits for the "onward" approval, unless stopover_wait_ok is true
   deploy_kit, deploy_label, site_program                      unpack a kit at the final node, then bind autonomy
   cash_floor  minimum cash to keep                            default CASH_FLOOR
 
@@ -115,7 +116,10 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
             return Step("fuel", _fuel_actions(d))
     elif m.state == "AWAITING_WEATHER":
         clear = (snapshot.get("home_weather") or {}).get("clearance") == "clear"
-        if "launch" in approved and clear:
+        # A craft waiting at the stopover for a person is exposed to debris there, so with an onward leg
+        # the launch goes only once the onward burn is approved too (or the wait is accepted explicitly).
+        onward_ready = not d.get("onward") or "onward" in approved or d.get("stopover_wait_ok")
+        if "launch" in approved and clear and onward_ready:
             launch = {"kind": "launch_transit", "assembly_id": d["assembly_id"],
                       "destination_node": d["destination_node"], "launch_azimuth_deg": float(d["launch_azimuth_deg"])}
             if d.get("kits"):
@@ -283,9 +287,21 @@ class MissionPolicy:
         m = load(conn, resolved.mission)
         if m is None or resolved.key in m.data.get("applied", []):
             return
+        before = m
         m = on_batch(m, resolved.step, resolved.outcome, resolved.receipts)
         m = replace(m, data={**m.data, "applied": m.data.get("applied", []) + [resolved.key]})
-        save(conn, m, resolved.receipts[-1].get("tick") if resolved.receipts else None)
+        tick = resolved.receipts[-1].get("tick") if resolved.receipts else None
+        save(conn, m, tick)
+        self._warn_if_stuck_at_stopover(conn, before, m, tick)
+
+    @staticmethod
+    def _warn_if_stuck_at_stopover(conn: sqlite3.Connection, before: Mission, after: Mission, tick: int | None) -> None:
+        if before.state == "AT_STOPOVER" and after.state == "HOLD":
+            from .daemon import alert
+            from .dispatcher import stream_tick
+            alert(conn, tick or stream_tick(conn) or 0, after.mission_id,
+                  f"mission {after.mission_id} is on HOLD at the stopover {after.data['destination_node']}: "
+                  f"{after.data.get('hold_reason')}. The craft is waiting there until a person resumes it")
 
     @staticmethod
     def _catch_up(conn: sqlite3.Connection, m: Mission, tick: int) -> Mission:
@@ -297,7 +313,9 @@ class MissionPolicy:
                             "WHERE mission = ? AND outcome IS NOT NULL ORDER BY rowid", (m.mission_id,)).fetchall()
         for key, step, outcome in rows:
             if key not in applied:
+                before = m
                 m = on_batch(m, step, outcome)
+                MissionPolicy._warn_if_stuck_at_stopover(conn, before, m, tick)
                 applied = applied + [key]
                 m = replace(m, data={**m.data, "applied": applied})
                 save(conn, m, tick)
