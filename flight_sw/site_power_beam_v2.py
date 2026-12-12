@@ -13,8 +13,17 @@
 #   * The parked upper stage had no program bound and burned out at 405 K. Bind a program to every craft.
 # No docstring on purpose: the live compiler rejects triple-quoted strings.
 
+def num(telem, key, default):
+    # A reading that is missing or null counts as the default. A null compared with a number would raise, and
+    # a program that raises leaves its last commands latched at full draw.
+    v = telem.get(key, default)
+    if v == None:
+        return default
+    return v
+
+
 def step_site(telem, mem):
-    t = telem.get("bus_temp_k", 290.0)
+    t = num(telem, "bus_temp_k", 290.0)
     cmd = {"enabled": True, "coolant_loop": "dual", "auto_repair": True, "heater_kw": 0.0}
     duty = 1.0
     # thermal: full duty up to 335 K (the cookbook's band is 245..335 K and the server throttles from 345 K),
@@ -27,8 +36,8 @@ def step_site(telem, mem):
     if t < 245.0:
         cmd["heater_kw"] = clamp((250.0 - t) * 2.0, 0.0, 40.0)
     # coolant: leave a leaking loop and never go back onto it
-    la = telem.get("loop_a_kpa", 250.0)
-    lb = telem.get("loop_b_kpa", 250.0)
+    la = num(telem, "loop_a_kpa", 250.0)
+    lb = num(telem, "loop_b_kpa", 250.0)
     if la < 215.0 or mem.get("pa", la) - la > 5.0:
         mem["a_bad"] = True
     if lb < 215.0 or mem.get("pb", lb) - lb > 5.0:
@@ -45,12 +54,12 @@ def step_site(telem, mem):
         cmd["coolant_loop"] = "loop_a" if la >= lb else "loop_b"
         duty = min(duty, 0.6)
     # radiation and debris
-    if telem.get("edac_seu_count", 0) > 0:
+    if num(telem, "edac_seu_count", 0) > 0:
         cmd["edac_scrub"] = True
-    if telem.get("sel_latched", False) == True:
+    if num(telem, "sel_latched", False) == True:
         cmd["avionics_power_cycle"] = True
         duty = 0.0
-    if telem.get("in_conjunction", False) == True or telem.get("collision_risk_pct", 0.0) > 1.2:
+    if num(telem, "in_conjunction", False) == True or num(telem, "collision_risk_pct", 0.0) > 1.2:
         cmd["evade_conjunction"] = True
     cmd["duty_cycle"] = clamp(duty, 0.0, 1.0)
     return cmd
