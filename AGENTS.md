@@ -10,6 +10,10 @@ Instructions for coding agents working in this repository.
 - `spacerace-docs/` — ICDs/cookbooks downloaded by `scripts/connect_spacerace.sh`
   (local-only mirror; the live match server is authoritative).
 
+## Agent model
+
+Default model for any Claude API call our code makes: `claude-fable-5-2` (organizer credits). Details and API rules are in `CLAUDE.md` → "Agent model".
+
 ## Agent skills
 
 ### Issue tracker

@@ -52,6 +52,16 @@ bash scripts/connect_spacerace.sh                                      # after 1
 bash scripts/azure/deploy.sh                                           # push current code to the Azure VM
 ```
 
+## Agent model (Claude API calls from our code)
+
+Default model for agents (strategist and any other Claude call): **`claude-fable-5-2`**. The organizer gives free credits for it. Override with `AGENT_MODEL` only if told to.
+
+- Leave out the `thinking` parameter (or send `{"type": "adaptive"}`). `budget_tokens`, disabled thinking, `temperature`/`top_p`/`top_k` and forced `tool_choice` `any`/`tool` all return 400. Use `tool_choice` `auto`.
+- Control depth with `output_config={"effort": "high"}`. Use `xhigh` only where it measurably helps.
+- Always check `stop_reason` before reading `content`. Handle `"refusal"`, and turn on server-side fallbacks: `client.beta.messages...(betas=["server-side-fallback-2026-07-01"], fallbacks="default")`.
+- Auth: `ant auth login` (zero-arg `anthropic.Anthropic()` picks it up) or `ANTHROPIC_API_KEY` in `.env`. Never commit keys.
+- LLM calls never run inside the 1 s daemon tick. The strategist proposes; plain code approves and executes.
+
 ## Git workflow
 
 - Branch per task: `dev2/booster-landing`, `eval/ingestor-replay`. Never commit to `main` directly.
