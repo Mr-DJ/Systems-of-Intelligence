@@ -16,12 +16,22 @@ Directives: by default the strategist only advises (decisions rows). With STRATE
 `directives` rows with status 'pending' for the daemon's governor; it never sets any other status. Proposed
 actions must be of a kind in PROPOSE_KINDS and pass the dispatcher's schema check, and a directive is keyed on
 a hash of its actions, so the same proposal is written once however often Claude repeats it.
+
+Two deterministic watches run every step, with or without Claude, and write `alert` decisions only on change:
+- snapshot-fee drain: metered telemetry/state pulls show up only as cash drops (the pulse has no fee counter),
+  so tick-to-tick drops that no action receipt explains and that are multiples of one ~$150-$450 charge are
+  counted as fees (start / >50% change / stop);
+- debris: the public /v1/catalog (fetched at most every 5 min, last good copy kept) gives collision_risk_pct
+  per node; alerts when a node holding our assemblies crosses 25/50/90% or a target shell changes band.
+  The rules do not say how collision_risk_pct becomes a loss probability, so no survival factor is applied:
+  shells at or above 50% are flagged "do not send hardware".
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import time
@@ -39,6 +49,17 @@ PROPOSE_KINDS = ("register_blueprint", "design_parametric_vehicle", "set_policy"
                  "publish_service_listing", "cancel_listing", "spot_trade", "refuel_assembly", "launch_transit",
                  "deploy_kit", "bind_flight_software", "bind_site_autonomy", "repay_credit")
 
+TARGET_SHELLS = ("sso_polar", "leo_return", "meo_ring", "geo_ring")
+RISK_BANDS = (25.0, 50.0, 90.0)                  # collision_risk_pct band edges for alerts
+BAND_LABEL = ("<25%", "25-50%", "50-90%", ">=90%")
+DO_NOT_SEND_PCT = 50.0                           # no rule turns risk into a loss probability: flag, don't multiply
+CATALOG_EVERY_S = 300.0                          # /v1/catalog is ~180 KB: at most one fetch per 5 min
+FEE_SINGLE_USD = (150.0, 450.0)                  # one metered pull charge (observed $230-$290, rising slowly)
+FEE_MAX_PER_TICK = 8                             # more charges than this in one tick is not a fee
+FEE_TOL = 0.08                                   # a drop matches n charges when drop/n is within 8% of the unit
+FEE_STOP_TICKS = 32                              # no charge for this long: the drain has stopped
+FEE_CHANGE = 0.5                                 # re-alert when the drain per tick moves by more than 50%
+
 SYSTEM_PROMPT = """You are the strategy officer of "our company" in Space Race, a live economic simulation of a \
 space company (10,080 ticks; score = Net Economic Value, NEV = cash + 1.10x active off-Earth assets + fleets, kits \
 and pads - debt). You get a snapshot of our company, the public market and our own models' forecasts.
@@ -47,7 +68,9 @@ Give a short, concrete strategy read for the team: what is happening to our mone
 the next few moves ranked by expected NEV gain. Use the numbers you are given and say when something is an \
 estimate. The team has decided not to spend money or launch until the cause of earlier vehicle losses is fixed; \
 respect that, and mark any move that costs money as needing team approval. Never invent action fields: if you \
-propose game actions, use only the action kinds named in the snapshot, or leave actions empty."""
+propose game actions, use only the action kinds named in the snapshot, or leave actions empty.
+
+Two deterministic watches are in the snapshot. `snapshot_fees`: metered pulls of company telemetry/state inferred from tick-to-tick cash drops that no action receipt explains (the pulse has no fee counter). Per /docs/protocol, compact telemetry pulls beyond 2 per 16 ticks cost $150-$5,000 each and full state pulls beyond 1 per 32 ticks cost $2,500-$25,000; the team's recorder uses the free stream, so any drain is waste to stop (charges_per_16_ticks, avg_charge_usd, drain_per_tick_usd, projected_loss_to_end_usd). `debris`: public catalog collision_risk_pct and orbital_debris_t at the nodes holding our assemblies or inbound transits (`our_nodes`), at the candidate shells (`targets`), and recent orbital impacts. The rules do not say how collision_risk_pct becomes a loss probability, so do not invent one: treat any node at or above 50% as "do not send hardware", say so, and prefer shells below it. Forecasts carry `target_node` and `do_not_send_hardware`; a forecast for an unsafe shell is not a reason to launch. `reach`: what our current rocket can carry to each Earth shell from the home spaceport, from a model calibrated to two server stand runs (`max_payload_t`, `carries_a_station`); forecasts repeat it as `current_lifter_max_payload_t`. Never recommend sending a station to a shell listed in `unreachable_with_a_station` with the current rocket: say that it needs a new vehicle design first, which is a separate cost and risk. When `reach` is null the model is not installed; say that reachability is unknown rather than assuming it."""
 
 OUTPUT_SCHEMA = {
     "type": "object",
@@ -124,8 +147,215 @@ def proposable_actions(spec: dict | None) -> dict:
     return {k: spec["actions"][k] for k in PROPOSE_KINDS if k in spec["actions"]}
 
 
-def situation(conn, macro: dict | None, samples: list[dict] | None = None) -> dict:
-    """Deterministic snapshot: cash trend, revenue counters, assemblies, recent receipts/flights, market."""
+def receipt_ticks(conn, since_tick: int) -> set[int]:
+    """Ticks with an action receipt (flattened table or raw stream packets): their cash moves are explained."""
+    out = {int(r[0]) for r in conn.execute("SELECT DISTINCT tick FROM stream_packets WHERE kind='action_receipt' "
+                                           "AND tick >= ?", (since_tick,))}
+    if "action_receipts" in _tables(conn):
+        out |= {int(r[0]) for r in conn.execute("SELECT DISTINCT tick FROM action_receipts WHERE tick >= ?",
+                                                (since_tick,))}
+    return out
+
+
+def _revenue(p: dict) -> float:
+    return (p.get("orbital_compute_revenue_usd") or 0) + (p.get("beamed_power_revenue_usd") or 0)
+
+
+def _fits(drops: list[float], unit: float) -> list[float]:
+    """Per-charge sizes d/n of the drops that are a whole number n (1..FEE_MAX_PER_TICK) of `unit` within FEE_TOL."""
+    out = []
+    for d in drops:
+        n = round(d / unit)
+        if 1 <= n <= FEE_MAX_PER_TICK and abs(d / n - unit) <= FEE_TOL * unit:
+            out.append(d / n)
+    return out
+
+
+def fee_unit_usd(drops: list[float]) -> float | None:
+    """Single-charge size. Every d/k (k = 1..FEE_MAX_PER_TICK) inside FEE_SINGLE_USD is a candidate; keep the
+    one that explains the most drops as whole multiples, ties going to the larger unit (fewer charges), then
+    return the median per-charge size of the drops it explains. A 4 x $270 drop is $270 x 4, not $360 x 3."""
+    lo, hi = FEE_SINGLE_USD
+    cands = {d / k for d in drops for k in range(1, FEE_MAX_PER_TICK + 1) if lo <= d / k <= hi}
+    if not cands:
+        return None
+    best = max(cands, key=lambda u: (len(_fits(drops, u)), u))
+    units = sorted(_fits(drops, best))
+    n = len(units)
+    return units[n // 2] if n % 2 else 0.5 * (units[n // 2 - 1] + units[n // 2])
+
+
+def snapshot_fee_drain(pulses: list[dict], busy_ticks=frozenset(), remaining_ticks: int = 0) -> dict | None:
+    """Metered-fee drain from the pulse cash series. Intervals holding an action receipt are skipped; in the
+    rest, a cash drop (revenue added back, credit interest taken out) counts as fees when it is a whole number
+    of charges of the common size. Returns None with fewer than two pulses."""
+    if len(pulses) < 2:
+        return None
+    drops, span, skipped = [], 0, 0
+    for a, b in zip(pulses, pulses[1:]):
+        gap = b["tick"] - a["tick"]
+        if gap <= 0 or any(a["tick"] < t <= b["tick"] for t in busy_ticks):
+            skipped += 1
+            continue
+        span += gap
+        d = (a.get("cash") or 0) - (b.get("cash") or 0) + (_revenue(b) - _revenue(a))
+        # Credit interest (0.015%/tick of debt) is a steady cost, not a fee: take it out before matching.
+        d -= (a.get("credit_debt") or 0) * market.CREDIT_INTEREST_PER_TICK * gap
+        if d > 0.5:
+            drops.append((b["tick"], gap, d))
+    unit = fee_unit_usd([d for _, _, d in drops])
+    charges, fee_usd, other_usd, last = 0, 0.0, 0.0, None
+    for t, gap, d in drops:
+        n = round(d / unit) if unit else 0
+        if 1 <= n <= FEE_MAX_PER_TICK * gap and abs(d / n - unit) <= FEE_TOL * unit:
+            charges, fee_usd, last = charges + n, fee_usd + d, t
+        else:
+            other_usd += d
+    per_tick = fee_usd / span if span else 0.0
+    active = charges >= 2 and last is not None and pulses[-1]["tick"] - last < FEE_STOP_TICKS
+    return {"source": "cash_delta (the pulse has no fee counter)", "window_ticks": span, "charges": charges,
+            "charges_per_16_ticks": round(16.0 * charges / span, 2) if span else 0.0,
+            "avg_charge_usd": round(fee_usd / charges, 2) if charges else None,
+            "drain_per_tick_usd": round(per_tick, 2), "last_charge_tick": last, "active": active,
+            "projected_loss_to_end_usd": round(per_tick * remaining_ticks) if active else 0,
+            "other_unexplained_drops_usd": round(other_usd, 2), "skipped_receipt_intervals": skipped}
+
+
+def fee_alert(fee: dict | None, prev: dict | None) -> tuple[str | None, dict | None]:
+    """(message or None, new state); state is {"active", "drain"}. Alerts on start, >50% change and stop."""
+    if fee is None:
+        return None, prev
+    rate = fee["drain_per_tick_usd"]
+    state = {"active": fee["active"], "drain": rate}
+    desc = (f"{fee['charges']} charges in {fee['window_ticks']} ticks ({fee['charges_per_16_ticks']:.1f} per 16 "
+            f"ticks) at ~${fee['avg_charge_usd'] or 0:,.0f} each = ${rate:,.0f}/tick, "
+            f"~${fee['projected_loss_to_end_usd']:,.0f} by match end if it continues")
+    if fee["active"] and not (prev and prev["active"]):
+        return (f"snapshot-fee drain started: {desc}. No action receipt explains these drops: someone is pulling "
+                f"metered company telemetry/state with our token (the recorder's stream is free)."), state
+    if fee["active"] and abs(rate - prev["drain"]) > FEE_CHANGE * max(prev["drain"], 1.0):
+        return f"snapshot-fee drain changed: {desc} (was ${prev['drain']:,.0f}/tick).", state
+    if not fee["active"] and prev and prev["active"]:
+        return f"snapshot-fee drain stopped: no charge since tick {fee['last_charge_tick']}.", state
+    return None, (prev if fee["active"] else state)
+
+
+def risk_band(pct: float) -> int:
+    return sum(pct >= b for b in RISK_BANDS)
+
+
+def node_risk(catalog: dict) -> dict[str, dict]:
+    return {n["id"]: {"risk_pct": round(float(n.get("collision_risk_pct") or 0.0), 1),
+                      "debris_t": round(float(n.get("orbital_debris_t") or 0.0), 1)}
+            for n in catalog.get("nodes") or [] if isinstance(n, dict) and "id" in n}
+
+
+def inbound_transits(conn, assemblies: list[dict]) -> list[tuple[str, str]]:
+    """(label, node) for our assemblies in transit: the destination of our latest launch_transit for it in
+    actions_sent, else the node the pulse reports."""
+    moving = {a.get("assembly_id"): a for a in assemblies if a.get("in_transit")}
+    if not moving:
+        return []
+    dest: dict = {}
+    if "actions_sent" in _tables(conn):
+        for r in conn.execute("SELECT actions_json FROM actions_sent WHERE COALESCE(outcome, '') != 'failed' "
+                              "ORDER BY tick DESC LIMIT 50"):
+            try:
+                acts = json.loads(r[0])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            for x in acts if isinstance(acts, list) else []:
+                if isinstance(x, dict) and x.get("kind") == "launch_transit" and x.get("destination_node"):
+                    dest.setdefault(x.get("assembly_id"), x["destination_node"])
+    out = []
+    for aid, a in moving.items():
+        node = dest.get(aid) or a.get("node_id")
+        if node:
+            out.append((a.get("label") or aid, node))
+    return out
+
+
+def debris_view(catalog: dict, assemblies: list[dict], inbound: list[tuple[str, str]]) -> dict:
+    """Collision risk at our nodes, inbound destinations and the candidate shells, plus recent impacts."""
+    risk = node_risk(catalog)
+
+    def row(node: str) -> dict:
+        r = risk.get(node)
+        if r is None:
+            return {"risk_pct": None, "debris_t": None, "band": "unknown", "do_not_send_hardware": None}
+        return {**r, "band": BAND_LABEL[risk_band(r["risk_pct"])],
+                "do_not_send_hardware": r["risk_pct"] >= DO_NOT_SEND_PCT}
+    ours: dict[str, dict] = {}
+    for a in assemblies:
+        if a.get("node_id") and not a.get("in_transit"):
+            ours.setdefault(a["node_id"], {**row(a["node_id"]), "assemblies": [], "inbound": []})[
+                "assemblies"].append(a.get("label") or a.get("assembly_id"))
+    for label, node in inbound:
+        ours.setdefault(node, {**row(node), "assemblies": [], "inbound": []})["inbound"].append(label)
+    targets = {n: row(n) for n in TARGET_SHELLS}
+    our_ids = {a.get("assembly_id") for a in assemblies if a.get("assembly_id")}
+    impacts = catalog.get("recent_impacts") or []
+    return {"catalog_tick": catalog.get("tick"), "our_nodes": ours, "targets": targets,
+            "unsafe_shells": [n for n, r in targets.items() if r["do_not_send_hardware"]],
+            "recent_impacts": len(impacts),
+            "recent_impacts_at_our_nodes": sum(1 for i in impacts if i.get("node_id") in ours),
+            "recent_impacts_on_our_assemblies": sum(1 for i in impacts if i.get("affected_assembly_id") in our_ids),
+            "latest_impacts": [{k: i.get(k) for k in ("tick", "node_id", "kind", "debris_added_t",
+                                                      "affected_assembly_id")} for i in impacts[:5]],
+            "risk_rule": "not defined in /docs/physics: no survival factor applied; >= 50% means do not send hardware"}
+
+
+def debris_alerts(view: dict, prev_bands: dict[str, int]) -> tuple[list[tuple[str, int, str]], dict[str, int]]:
+    """[(node, band, message)] for band changes at nodes holding our assemblies and at the target shells, and
+    the new band map. A node seen for the first time alerts only if it is already at or above 25%."""
+    watch = {n: "our " + ", ".join(map(str, r["assemblies"])) for n, r in view["our_nodes"].items() if r["assemblies"]}
+    for n in TARGET_SHELLS:
+        watch[n] = (watch[n] + "; target shell") if n in watch else "target shell"
+    rows = {**view["targets"], **view["our_nodes"]}
+    out, bands = [], dict(prev_bands)
+    for node, what in watch.items():
+        pct = rows[node]["risk_pct"]
+        if pct is None:
+            continue
+        b, old = risk_band(pct), prev_bands.get(node)
+        bands[node] = b
+        if b == old or (old is None and b == 0):
+            continue
+        verdict = "do not send hardware" if pct >= DO_NOT_SEND_PCT else "below the 50% do-not-send line"
+        was = BAND_LABEL[old] if old is not None else "not seen before"
+        out.append((node, b, f"debris: {node} ({what}) collision risk {pct:.0f}%, band {BAND_LABEL[b]} "
+                             f"(was {was}), debris {rows[node]['debris_t']:.0f} t; {verdict}."))
+    return out, bands
+
+
+MIN_STATION_T = 6.8  # lightest useful station: one transmitter with radiator and battery (issue #54)
+
+
+def reach_view(catalog: dict, spaceport_id: str | None) -> dict | None:
+    """What the Starter Lifter Mk-I can carry to each Earth shell from our home spaceport, from astro.py's
+    reach model calibrated to the stand runs (PR #52). None when that model or the spaceport is missing."""
+    from ground_segment import astro
+    if not all(hasattr(astro, f) for f in ("reach_table", "shell_collision_risk", "shell_planes", "orbit_dv_left_ms")):
+        return None
+    sp = {p["id"]: p for p in catalog.get("earth_spaceports") or []}.get(spaceport_id or "")
+    if not sp:
+        return None
+    try:
+        rows = astro.reach_table(sp["lat_deg"], sp["min_azimuth_deg"], sp["max_azimuth_deg"],
+                                 risk=astro.shell_collision_risk(catalog), planes=astro.shell_planes(catalog))
+    except Exception:  # a model error must not stop the status line
+        return None
+    shells = {r["shell"]: {"dv_needed_after_parking_ms": round(r["dv_need_ms"]), "max_payload_t": round(r["max_payload_t"], 1),
+                           "via": r.get("via"), "carries_a_station": r["max_payload_t"] >= MIN_STATION_T}
+              for r in rows}
+    return {"vehicle": "Starter Lifter Mk-I", "spaceport": sp["id"], "min_station_t": MIN_STATION_T, "shells": shells,
+            "unreachable_with_a_station": sorted(n for n, r in shells.items() if not r["carries_a_station"])}
+
+
+def situation(conn, macro: dict | None, samples: list[dict] | None = None, catalog: dict | None = None,
+              catalog_meta: dict | None = None) -> dict:
+    """Deterministic snapshot: cash trend, revenue counters, assemblies, recent receipts/flights, market,
+    snapshot-fee drain and, with a catalog, debris risk (`catalog_meta`: age_s, last_fetch_ok)."""
     pulses = recent_pulses(conn)
     s: dict = {"have_telemetry": bool(pulses)}
     if pulses:
@@ -145,6 +375,11 @@ def situation(conn, macro: dict | None, samples: list[dict] | None = None) -> di
                              for a in last.get("assemblies") or []],
                  home_weather=(last.get("home_weather") or {}).get("clearance"),
                  remaining_ticks=market.MATCH_TICKS - last["tick"])
+        s["snapshot_fees"] = snapshot_fee_drain(pulses, receipt_ticks(conn, first["tick"]), s["remaining_ticks"])
+    if catalog:
+        raw = (pulses[-1].get("assemblies") or []) if pulses else []
+        s["debris"] = {**debris_view(catalog, raw, inbound_transits(conn, raw)), **(catalog_meta or {})}
+        s["reach"] = reach_view(catalog, pulses[-1].get("home_spaceport_id") if pulses else None)
     t = _tables(conn)
     if "action_receipts" in t:
         # seq restarts with each stream epoch: read the current epoch only, or old rows hide new receipts.
@@ -164,22 +399,31 @@ def situation(conn, macro: dict | None, samples: list[dict] | None = None) -> di
                        for k, v in sectors.items()}
         tick = int(macro.get("tick") or s.get("tick") or 0)
         fc = {}
-        # meo_ring is the beamed-power case: sso_polar sits at 100% collision risk (#12), so it is not offered.
-        for sector, out, label in (("orbital_compute", market.compute_cluster_pflops(25_000, 300, 0.65), "compute_cluster_leo"),
-                                   ("beamed_energy", market.transmitter_mwh("meo_ring"), "transmitter_meo")):
+        risk = (s.get("debris") or {}).get("targets") or {}
+        # Beamed power is forecast at meo_ring and geo_ring; sso_polar sits at 100% collision risk (#12).
+        for sector, out, label, node in (
+                ("orbital_compute", market.compute_cluster_pflops(25_000, 300, 0.65), "compute_cluster_leo", "leo_return"),
+                ("beamed_energy", market.transmitter_mwh("meo_ring"), "transmitter_meo", "meo_ring"),
+                ("beamed_energy", market.transmitter_mwh("geo_ring"), "transmitter_geo", "geo_ring")):
             v = sectors[sector]
             slope = market.supply_slope_per_tick([(r["tick"], r["supply"][sector]) for r in samples or []])
             f = market.revenue_forecast(sector, out, tick, v["tick_world_supply"], v["demand_capacity"], slope,
                                         base=v["base_price_usd"])
+            # Revenue assumes the hardware survives. The rules give no formula from collision_risk_pct to a
+            # loss probability, so the forecast is flagged rather than discounted.
             fc[label] = {"revenue_to_end_usd": round(f["revenue_usd"]), "price_at_end": round(f["price_at_end"], 2),
-                         "rival_supply_growth_per_tick": round(slope, 4)}
+                         "rival_supply_growth_per_tick": round(slope, 4), "target_node": node,
+                         "collision_risk_pct": (risk.get(node) or {}).get("risk_pct"),
+                         "do_not_send_hardware": (risk.get(node) or {}).get("do_not_send_hardware"),
+                         "current_lifter_max_payload_t": ((((s.get("reach") or {}).get("shells") or {}).get(node) or {})
+                                                          .get("max_payload_t"))}
         s["forecasts"] = fc
     return s
 
 
 def deterministic_read(s: dict) -> str:
     if not s.get("have_telemetry"):
-        return "No telemetry_pulse in the DB yet; waiting for the recorder."
+        return " ".join(["No telemetry_pulse in the DB yet; waiting for the recorder."] + debris_read(s.get("debris")))
     parts = [f"tick {s['tick']}: cash ${s['cash']:,.0f} ({s['cash_change_per_tick']:+,.0f}/tick over "
              f"{s['window_ticks']} ticks), revenue {s['revenue_per_tick']:+,.0f}/tick, "
              f"{len(s['assemblies'])} assemblies, weather {s['home_weather']}"]
@@ -191,7 +435,42 @@ def deterministic_read(s: dict) -> str:
         oc = m["orbital_compute"]
         parts.append(f"compute ${oc['price']:.0f} vs base ${oc['base_price']:.0f} "
                      f"(supply {oc['world_supply']}/{oc['demand_capacity']})")
+    fee = s.get("snapshot_fees")
+    if fee and fee["active"]:
+        parts.append(f"snapshot-fee drain {fee['charges_per_16_ticks']:.1f} charges/16 ticks at "
+                     f"~${fee['avg_charge_usd']:,.0f} = ${fee['drain_per_tick_usd']:,.0f}/tick "
+                     f"(~${fee['projected_loss_to_end_usd']:,.0f} by match end)")
+    parts.extend(debris_read(s.get("debris")))
+    reach = s.get("reach")
+    if reach and reach["unreachable_with_a_station"]:
+        parts.append(f"{reach['vehicle']} cannot carry a station (>= {reach['min_station_t']} t) to: "
+                     + ", ".join(reach["unreachable_with_a_station"]))
     return "; ".join(parts)
+
+
+def debris_read(d: dict | None) -> list[str]:
+    """Plain-language debris parts for the status line: unsafe shells, safe shells, our nodes at risk."""
+    if not d:
+        return []
+    t = d["targets"]
+
+    def fmt(nodes: list[str]) -> str:
+        return ", ".join(f"{n} {t[n]['risk_pct']:.0f}%" for n in nodes)
+    unsafe = d["unsafe_shells"]
+    ok = [n for n in TARGET_SHELLS if t[n]["risk_pct"] is not None and n not in unsafe]
+    out = [f"UNSAFE shells (collision risk >= {DO_NOT_SEND_PCT:.0f}%, do not send hardware): {fmt(unsafe)}"
+           if unsafe else "no target shell at or above 50% collision risk"]
+    if ok:
+        out.append(f"shells below 50%: {fmt(ok)}")
+    hot = [f"{n} {r['risk_pct']:.0f}% ({', '.join(map(str, r['assemblies'] + r['inbound']))})"
+           for n, r in d["our_nodes"].items() if r["risk_pct"] is not None and r["risk_pct"] >= RISK_BANDS[0]]
+    if hot:
+        out.append("our hardware at debris risk: " + "; ".join(hot))
+    if d.get("recent_impacts_on_our_assemblies"):
+        out.append(f"{d['recent_impacts_on_our_assemblies']} recent impacts hit our assemblies")
+    if d.get("stale"):
+        out.append(f"(debris from catalog tick {d.get('catalog_tick')}, {d.get('age_s', 0):.0f} s old: stale)")
+    return out
 
 
 def triggers(s: dict, prev: dict | None) -> list[str]:
@@ -316,6 +595,27 @@ def write_read(conn, tick: int | None, read: dict, propose: bool, spec: dict | N
     return n
 
 
+def restore_alert_state(conn) -> tuple[dict | None, dict[str, int]]:
+    """Last alert state from our own `alert` decisions (refs snapshot_fee:on:<usd per tick> / snapshot_fee:off
+    and debris:<node>:<band>), so a restart does not repeat alerts."""
+    fee, bands = None, {}
+    try:
+        rows = conn.execute("SELECT ref FROM decisions WHERE actor=? AND kind='alert' AND ref IS NOT NULL "
+                            "ORDER BY id", (ACTOR,)).fetchall()
+    except sqlite3.Error:
+        return fee, bands
+    for r in rows:
+        part = str(r[0]).split(":")
+        try:
+            if part[0] == "snapshot_fee":
+                fee = {"active": part[1] == "on", "drain": float(part[2]) if len(part) > 2 else 0.0}
+            elif part[0] == "debris" and len(part) == 3:
+                bands[part[1]] = int(part[2])
+        except (IndexError, ValueError):
+            continue
+    return fee, bands
+
+
 # --------------------------------------------------------------------------- loop
 def _load_spec() -> dict | None:
     try:
@@ -335,6 +635,19 @@ async def fetch_macro(base_url: str) -> dict | None:
         return None
 
 
+async def fetch_catalog(base_url: str) -> dict | None:
+    """Public /v1/catalog ($0, ~180 KB). None on any network or shape problem."""
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as c:
+            r = await c.get(f"{base_url}/v1/catalog")
+            r.raise_for_status()
+            data = r.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("nodes"), list) else None
+
+
 class Strategist:
     def __init__(self, conn, client=None, model: str = DEFAULT_MODEL, base_url: str = "",
                  llm_every_s: float = 600.0, propose: bool = False, samples_path: str | None = None,
@@ -347,16 +660,54 @@ class Strategist:
         self.last_llm = -float("inf")
         self.last_status = -float("inf")
         self.llm_down = False
+        self.catalog: dict | None = None
+        self.catalog_at = self.catalog_tried_at = -math.inf
+        self.catalog_ok = True
+        self.fee_state, self.debris_bands = restore_alert_state(conn)
 
-    async def step(self, now: float | None = None, macro: dict | None = None) -> dict:
+    async def refresh_catalog(self, now: float, catalog: dict | None = None) -> None:
+        """Use a given catalog, or fetch at most every CATALOG_EVERY_S; on failure keep the last good one."""
+        if catalog is None and self.base_url and now - self.catalog_tried_at >= CATALOG_EVERY_S:
+            self.catalog_tried_at = now
+            catalog = await fetch_catalog(self.base_url)
+            self.catalog_ok = catalog is not None
+        if catalog is not None:
+            self.catalog, self.catalog_at = catalog, now
+
+    def catalog_meta(self, now: float) -> dict:
+        age = now - self.catalog_at
+        return {"age_s": round(age), "last_fetch_ok": self.catalog_ok,
+                "stale": (not self.catalog_ok) or age > 2 * CATALOG_EVERY_S}
+
+    def write_alerts(self, s: dict) -> list[str]:
+        """Alert decisions for snapshot-fee and debris changes; returns trigger reasons for Claude."""
+        tick = s.get("tick") if s.get("tick") is not None else (s.get("debris") or {}).get("catalog_tick")
+        why = []
+        msg, self.fee_state = fee_alert(s.get("snapshot_fees"), self.fee_state)
+        if msg:
+            st = self.fee_state
+            log_decision(self.conn, tick, "alert", msg,
+                         ref=f"snapshot_fee:on:{st['drain']:.2f}" if st["active"] else "snapshot_fee:off")
+            why.append("snapshot-fee alert")
+        if s.get("debris"):
+            alerts, self.debris_bands = debris_alerts(s["debris"], self.debris_bands)
+            for node, band, text in alerts:
+                log_decision(self.conn, tick, "alert", text, ref=f"debris:{node}:{band}")
+            if alerts:
+                why.append("debris alert")
+        return why
+
+    async def step(self, now: float | None = None, macro: dict | None = None, catalog: dict | None = None) -> dict:
         now = time.time() if now is None else now
         if macro is None and self.base_url:
             macro = await fetch_macro(self.base_url)
+        await self.refresh_catalog(now, catalog)
         samples = market.record_macro_sample(self.samples_path, macro) if (macro and self.samples_path) else []
-        s = await asyncio.to_thread(situation, self.conn, macro, samples)
+        s = await asyncio.to_thread(situation, self.conn, macro, samples, self.catalog,
+                                    self.catalog_meta(now) if self.catalog else None)
         if self.propose:
             s["proposable_actions"] = proposable_actions(self.spec)
-        why = triggers(s, self.prev)
+        why = triggers(s, self.prev) + self.write_alerts(s)
         self.prev = s
         tick = s.get("tick")
         result = {"tick": tick, "triggers": why, "llm": False}
