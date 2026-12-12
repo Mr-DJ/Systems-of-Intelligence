@@ -4,7 +4,9 @@ Runs a flight_sw step(telem, mem) script for $0 so it can be tuned before paying
 
   .venv/bin/python tools/sim_ascent.py flight_sw/ascent_v1.py                # one nominal flight, verbose
   .venv/bin/python tools/sim_ascent.py flight_sw/ascent_v1.py --seeds 50     # random-variation sweep
-  options: --lat 28.57 --az 45 --elev 3 --wind 0 --payload 0
+  options: --lat 69.294 --az 90 --elev 18 --wind 0 --payload 0 --max-q 52000
+  defaults are our home spaceport earth_andoya (catalog: 69.294 N, 18 m, azimuth corridor -20..95 deg);
+  --az outside the corridor is refused, like the server and the flight stand do.
 
 Approximations (not in the public spec, so this will not match the server exactly):
   * fairing mass and bus mass are guesses (FAIRING_T, BUS_T below)
@@ -24,6 +26,10 @@ ATM_TOP = 110_000.0
 FAIRING_T = 2.0   # guess
 BUS_T = 1.5       # guess: solar/radiator/avionics bus carried by stage 2
 MIN_SAFE_PERI = ATM_TOP + 35_000.0  # 145 km
+K_SG = 1.7415e-4             # Earth Sutton-Graves constant (PHYSICS_SPEC planetary table)
+UNFAIRED_QDOT_MAX = 280_000.0  # W/m^2, ascent RUD limit without fairing
+# earth_andoya from GET /v1/catalog
+HOME_LAT, HOME_ELEV, AZ_MIN, AZ_MAX = 69.294, 18.0, -20.0, 95.0
 
 
 def stage_dry_mass(m_prop, tank_frac, f_total_kn, n_eng, eps, reusable):
@@ -45,7 +51,9 @@ for s in STAGES:
     s["dry"] = stage_dry_mass(s["prop"], s["tank"], s["n"] * s["f_eng"], s["n"], s["eps"], s["reusable"])
     s["isp_vac"] = isp_vac(s["isp_base"], s["eps"])
 
-FAIRING_D, FAIRING_L, MAX_Q = 4.8, 12.5, 54_000.0
+# PHYSICS_SPEC default max_q_limit_pa is 52 kPa (notes quote 54 kPa for the starter fairing; use the stricter one)
+FAIRING_D, FAIRING_L = 4.8, 12.5
+MAX_Q = 52_000.0
 
 
 def atmosphere(h_asl, atm_disp):
@@ -95,8 +103,9 @@ def load_step(path):
     return ns["step"]
 
 
-def fly(step, lat=28.57, az=45.0, elev=3.0, live_shear=0.0, payload=0.0, seed=None, target_alt=220_000.0,
-        verbose=False, t_max=1200.0):
+def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0, seed=None, target_alt=220_000.0,
+        verbose=False, t_max=1200.0, max_q=None):
+    q_lim_faired = max_q if max_q else MAX_Q
     rng = random.Random(seed)
     atm_disp = rng.uniform(0.985, 1.015) if seed is not None else 1.0
     thrust_disp = rng.uniform(0.990, 1.010) if seed is not None else 1.0
@@ -117,6 +126,7 @@ def fly(step, lat=28.57, az=45.0, elev=3.0, live_shear=0.0, payload=0.0, seed=No
         return (m + payload + BUS_T + (FAIRING_T if fairing else 0.0)) * 1000.0
 
     throttle_out = 0.0
+    g_now = 0.0
     while t < t_max:
         alt = r - R
         h_asl = max(0.0, alt) + elev
@@ -137,8 +147,8 @@ def fly(step, lat=28.57, az=45.0, elev=3.0, live_shear=0.0, payload=0.0, seed=No
                  "target_alt_m": target_alt, "downrange_m": th * R, "v_radial_ms": vr, "v_tangential_ms": vt,
                  "v_rel_tangential_ms": vt - v_rot * (r / R), "v_air_ms": v_air, "speed_ms": math.hypot(vr, vt),
                  "orbital_speed_ms": math.hypot(vr, vt), "mach": mach, "dyn_pressure_pa": q,
-                 "max_q_limit_pa": MAX_Q if fairing or alt > ATM_TOP else 14_000.0, "atm_pressure_pa": p_amb,
-                 "g_load": peak_g, "mass_t": m / 1000.0, "stage_idx": stage, "stage_fuel_t": fuel[stage],
+                 "max_q_limit_pa": q_lim_faired if fairing or h_asl >= ATM_TOP else 14_000.0, "atm_pressure_pa": p_amb,
+                 "g_load": g_now, "mass_t": m / 1000.0, "stage_idx": stage, "stage_fuel_t": fuel[stage],
                  "engine_count": s["n"], "single_engine_thrust_kn": s["f_eng"], "min_throttle": 0.32,
                  "max_thrust_kn": f_max_kn, "isp_eff_s": s["isp_vac"] * eta, "nozzle_eps": s["eps"],
                  "fairing_attached": fairing, "wind_shear_ms": live_shear}
@@ -175,9 +185,13 @@ def fly(step, lat=28.57, az=45.0, elev=3.0, live_shear=0.0, payload=0.0, seed=No
 
         # limits
         aoa = abs(pitch - math.atan2(vr, v_air_t)) if v_air > 40 else 0.0
-        q_lim = MAX_Q if fairing or h_asl >= ATM_TOP else 14_000.0
+        q_lim = q_lim_faired if fairing or h_asl >= ATM_TOP else 14_000.0
         if q > q_lim or (q > 5000 and q * math.sin(min(math.pi, aoa)) > 0.30 * q_lim):
             return dict(outcome="rud_aero", t=t, alt_km=alt / 1e3, q=q, aoa_deg=math.degrees(aoa), events=events)
+        if not fairing and rho > 0.0:
+            q_dot = K_SG * math.sqrt(rho / 1.5) * v_air ** 3
+            if q_dot > UNFAIRED_QDOT_MAX:
+                return dict(outcome="rud_unfaired_heating", t=t, alt_km=alt / 1e3, q_dot=q_dot, events=events)
         if alt < -1.0:
             return dict(outcome="impact", t=t, events=events)
 
@@ -206,6 +220,7 @@ def fly(step, lat=28.57, az=45.0, elev=3.0, live_shear=0.0, payload=0.0, seed=No
         if r < R:  # still on the pad
             r, vr = R, max(0.0, vr)
         g = (f_n / m) / G0
+        g_now = g
         peak_g, peak_q = max(peak_g, g), max(peak_q, q)
         if g > 13.0:
             return dict(outcome="rud_g_load", t=t, events=events)
@@ -222,24 +237,27 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("script")
     ap.add_argument("--seeds", type=int, default=0)
-    ap.add_argument("--lat", type=float, default=28.57)
-    ap.add_argument("--az", type=float, default=45.0)
-    ap.add_argument("--elev", type=float, default=3.0)
+    ap.add_argument("--lat", type=float, default=HOME_LAT)
+    ap.add_argument("--az", type=float, default=90.0)
+    ap.add_argument("--elev", type=float, default=HOME_ELEV)
+    ap.add_argument("--max-q", type=float, default=MAX_Q)
     ap.add_argument("--wind", type=float, default=0.0)
     ap.add_argument("--payload", type=float, default=0.0)
     a = ap.parse_args()
+    if a.lat == HOME_LAT and not (AZ_MIN <= a.az <= AZ_MAX):
+        ap.error(f"--az {a.az} is outside earth_andoya's corridor [{AZ_MIN}, {AZ_MAX}]")
     step = load_step(a.script)
     print("Stage dry masses (t):", {s["name"]: round(s["dry"], 2) for s in STAGES},
           "Isp vac:", {s["name"]: round(s["isp_vac"], 1) for s in STAGES})
     if a.seeds == 0:
-        res = fly(step, a.lat, a.az, a.elev, a.wind, a.payload, None, verbose=True)
+        res = fly(step, a.lat, a.az, a.elev, a.wind, a.payload, None, verbose=True, max_q=a.max_q)
         for e in res.pop("events", []):
             print("  ", e)
         print(res)
     else:
         outcomes = {}
         for sd in range(a.seeds):
-            res = fly(load_step(a.script), a.lat, a.az, a.elev, a.wind, a.payload, sd)
+            res = fly(load_step(a.script), a.lat, a.az, a.elev, a.wind, a.payload, sd, max_q=a.max_q)
             outcomes.setdefault(res["outcome"], []).append(res)
         for k, v in outcomes.items():
             ex = v[0]
