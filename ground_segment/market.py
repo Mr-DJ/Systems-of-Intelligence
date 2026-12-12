@@ -346,6 +346,42 @@ def power_thermal_budget(modules: dict[str, int], catalog_modules: list[dict], n
             "ok": gen >= draw and T_eq <= T_COMPUTE_FULL_K and store >= eclipse_kwh}
 
 
+# Off-Earth bill-of-materials fields in catalog .modules[] (tonnes per module).
+OFF_EARTH_BOM = ("fab_rare_t", "fab_semiconductors_t", "fab_pgms_t", "fab_thorium_t")
+# Largest totals the live server built on Earth (2026-12-12): one solar_power_transmitter (rare 0.40, semis 0.45;
+# PowerSat-1T = frame_orbital + transmitter + radiator + battery_bank, 9.8 t, $127k) and one compute_cluster
+# (rare 0.30, semis 0.75). No pgms/thorium design has been tried.
+EARTH_OK_BOM = {"fab_rare_t": 0.40, "fab_semiconductors_t": 0.75, "fab_pgms_t": 0.0, "fab_thorium_t": 0.0}
+# Smallest totals it refused ("requires Vacuum Orbital Shipyard assembly"): two transmitters.
+EARTH_REFUSED_BOM = {"fab_rare_t": 0.80, "fab_semiconductors_t": 0.90}
+
+
+def earth_buildable(modules: dict[str, int] | list[str], catalog_modules: list[dict]) -> tuple[bool, dict]:
+    """Can this design be built at an Earth spaceport, or does it need an orbital shipyard?
+
+    Sums `OFF_EARTH_BOM` over the modules ({"kind": count} or a list of kinds, repeats allowed). Returns
+    (buildable, {field: total, ..., "band": "known_good" | "unverified" | "refused"}). The server's real
+    threshold is unknown: True only at or below every `EARTH_OK_BOM` total; "refused" at or above both refused
+    rare or semis total. Anything in between is unverified and returned as not buildable."""
+    counts = dict(modules) if isinstance(modules, dict) else {}
+    if not isinstance(modules, dict):
+        for kind in modules:
+            counts[kind] = counts.get(kind, 0) + 1
+    spec = {m["kind"]: m for m in catalog_modules}
+    totals = {f: 0.0 for f in OFF_EARTH_BOM}
+    for kind, n in counts.items():
+        for f in OFF_EARTH_BOM:
+            totals[f] += n * (spec[kind].get(f) or 0.0)
+    eps = 1e-9
+    if all(totals[f] <= EARTH_OK_BOM[f] + eps for f in OFF_EARTH_BOM):
+        band = "known_good"
+    elif all(totals[f] >= v - eps for f, v in EARTH_REFUSED_BOM.items()):
+        band = "refused"
+    else:
+        band = "unverified"
+    return band == "known_good", {**totals, "band": band}
+
+
 # --------------------------------------------------------------------------- spaceports
 def rank_spaceports(catalog: dict, target_node: str, stages: list[tuple[str, float]] | None = None,
                     usd_per_ms: float = 30.0, usd_per_wait_tick: float = 5_000.0) -> list[dict]:

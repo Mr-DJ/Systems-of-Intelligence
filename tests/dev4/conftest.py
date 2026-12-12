@@ -19,9 +19,11 @@ def catalog():
     return {
         "tick": 1800,
         "modules": [
-            _module("compute_cluster", 72_000.0, 6.0, power_draw_kw=180.0, heat_gen_kw=180.0),
+            _module("compute_cluster", 72_000.0, 6.0, power_draw_kw=180.0, heat_gen_kw=180.0,
+                    fab_rare_t=0.3, fab_semiconductors_t=0.75, fab_pgms_t=0.0, fab_thorium_t=0.0),
             _module("solar_power_transmitter", 68_000.0, 3.8, power_gen_kw=420.0, power_draw_kw=12.0,
-                    heat_gen_kw=68.0, heat_reject_kw=36.0, storage_kwh=60.0),
+                    heat_gen_kw=68.0, heat_reject_kw=36.0, storage_kwh=60.0, fab_rare_t=0.4, fab_semiconductors_t=0.45,
+                    fab_pgms_t=0.0, fab_thorium_t=0.0),
             _module("radiator", 9_000.0, 1.0, power_draw_kw=1.5, heat_reject_kw=180.0),
             _module("battery_bank", 16_000.0, 2.0, heat_gen_kw=2.0, storage_kwh=850.0),
             _module("frame_orbital", 34_000.0, 3.0, is_frame=True),
