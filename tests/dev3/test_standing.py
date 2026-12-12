@@ -1,4 +1,6 @@
 """Standing orders: repay credit and repair worn craft while nobody is watching. Off until a person sets them."""
+import json
+
 import pytest
 
 from ground_segment import daemon, dispatcher
@@ -19,6 +21,8 @@ WAIT = daemon.STANDING_EVERY_TICKS
 def nothing_set(monkeypatch):
     monkeypatch.delenv("REPAY_KEEP_CASH_USD", raising=False)
     monkeypatch.delenv("REPAIR_BELOW_HEALTH", raising=False)
+    for name in ("ARMED", "STATE_PATH", "MAX_MISSIONS", "LAST_START_TICK"):
+        monkeypatch.delenv(f"GEO_CAMPAIGN_{name}", raising=False)
 
 
 def orders(db, snap=SNAP):
@@ -122,3 +126,68 @@ def test_a_game_clock_that_restarted_does_not_block_an_order(db, monkeypatch):
 def test_the_daemon_runs_the_standing_orders_by_default():
     import inspect
     assert "StandingPolicy()" in inspect.getsource(daemon.run)
+
+
+# ---- one sender at a time: the daemon stays quiet while the armed GEO campaign can still post
+
+FLYING = {"missions": [{"no": 5, "phase": "LAUNCHED", "started": True}]}
+FINISHED = {"missions": [{"no": 5, "phase": "DONE", "started": True}]}
+
+
+def campaign(monkeypatch, tmp_path, state=None, **settings):
+    path = tmp_path / "campaign.json"
+    if state is not None:
+        path.write_text(state if isinstance(state, str) else json.dumps(state))
+    monkeypatch.setenv("GEO_CAMPAIGN_ARMED", "1")
+    monkeypatch.setenv("GEO_CAMPAIGN_STATE_PATH", str(path))
+    for name, value in settings.items():
+        monkeypatch.setenv(f"GEO_CAMPAIGN_{name}", str(value))
+
+
+def test_a_campaign_that_is_not_armed_never_holds_the_daemon(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEO_CAMPAIGN_STATE_PATH", str(tmp_path / "missing.json"))
+    assert daemon.campaign_may_post(100) is None
+
+
+@pytest.mark.parametrize("state, why", [
+    (None, "can still start"), ({"missions": []}, "can still start"), (FLYING, "in progress"),
+    ({"missions": [{"no": 5, "phase": "PLANNED", "started": False}]}, "in progress"),
+    ({**FINISHED, "pending": {"key": "geoc5:finalize:0"}}, "waiting for the results"),
+    (FINISHED, "can still start"), ("{not json", "cannot be read"), ("[1, 2]", "cannot be read")])
+def test_an_armed_campaign_that_may_still_post_holds_the_daemon(tmp_path, monkeypatch, state, why):
+    campaign(monkeypatch, tmp_path, state)
+    assert why in daemon.campaign_may_post(100)
+
+
+def test_settings_that_cannot_be_read_hold_the_daemon(tmp_path, monkeypatch):
+    campaign(monkeypatch, tmp_path, FINISHED, MAX_MISSIONS="abc")
+    assert "cannot be read" in daemon.campaign_may_post(100)
+
+
+@pytest.mark.parametrize("state, settings", [
+    ({**FINISHED, "halted": "two consecutive failed missions"}, {}),
+    (FINISHED, {"MAX_MISSIONS": 1}),
+    (FINISHED, {"LAST_START_TICK": 99}),
+    ({"missions": []}, {"LAST_START_TICK": 99})])
+def test_a_campaign_that_is_finished_for_good_lets_the_daemon_send(tmp_path, monkeypatch, state, settings):
+    campaign(monkeypatch, tmp_path, state, **settings)
+    assert daemon.campaign_may_post(100) is None
+
+
+def test_no_standing_order_is_recorded_while_a_campaign_mission_flies_and_one_is_after_it(db, tmp_path, monkeypatch):
+    monkeypatch.setenv("REPAY_KEEP_CASH_USD", "250000")
+    campaign(monkeypatch, tmp_path, FLYING, MAX_MISSIONS=1)
+    policy = daemon.StandingPolicy()
+    assert daemon.tick_once(db, SPEC, policy, SNAP, armed=True) == []
+    assert sent(db) == 0
+    (tmp_path / "campaign.json").write_text(json.dumps(FINISHED))
+    assert daemon.tick_once(db, SPEC, policy, {**SNAP, "tick": 101}, armed=True) == ["standing:repay:101"]
+
+
+def test_a_free_directive_also_waits_for_the_campaign(db, tmp_path, monkeypatch):
+    campaign(monkeypatch, tmp_path, FLYING)
+    with db:
+        db.execute("INSERT INTO directives (source, title, reasoning, actions_json, created_tick) "
+                   "VALUES ('strategist', 't', 'r', ?, 5)", (json.dumps([{"kind": "cancel_market_order", "order_id": "ord-1"}]),))
+    assert daemon.tick_once(db, SPEC, daemon.DirectivePolicy(SPEC), SNAP, armed=True) == []
+    assert sent(db) == 0

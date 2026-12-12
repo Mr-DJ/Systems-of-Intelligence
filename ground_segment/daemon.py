@@ -202,6 +202,38 @@ class DirectivePolicy:
         log("directive", id=did, status=status, verdict=verdict)
 
 
+# ---------------------------------------------------------------- one sender at a time (the GEO campaign)
+
+def campaign_may_post(tick: int) -> str | None:
+    """Why the daemon must send nothing because of the GEO campaign, or None when the campaign cannot post.
+
+    geo_campaign.py reads its results from a feed where receipts carry no key, so a receipt from any other
+    sender can be taken as the result of its build or its launch (a second rocket bought, or a flight
+    abandoned). While the campaign is armed the daemon therefore stays quiet until the campaign is finished
+    for good: no mission in progress, and none can start (halted, all missions used, or past its last start
+    tick). Anything that cannot be read counts as "may post".
+    """
+    if os.environ.get("GEO_CAMPAIGN_ARMED", "0") != "1":
+        return None
+    try:
+        from . import geo_campaign
+        cfg = geo_campaign.Config.from_env()
+        state = geo_campaign.load_state(cfg.state_path)
+        if state.get("pending"):
+            return "the GEO campaign is waiting for the results of a batch"
+        if geo_campaign.active_mission(state) is not None:
+            return "a GEO campaign mission is in progress"
+        started = sum(1 for m in state["missions"] if m.get("started"))
+        if state.get("halted") or started >= cfg.max_missions or tick > cfg.last_start_tick:
+            return None
+        return "the GEO campaign can still start a mission"
+    except Exception as exc:  # settings or state that cannot be read: assume it may post
+        return f"the GEO campaign's state cannot be read ({type(exc).__name__})"
+
+
+_campaign_seen: dict[int, str | None] = {}  # per connection, so a change is reported once, not every tick
+
+
 # ---------------------------------------------------------------- standing orders (off until a person sets them)
 
 # A standing order fires again only once its last batch is certainly over: the receipt timeout, plus the
@@ -401,6 +433,16 @@ def tick_once(conn: sqlite3.Connection, spec: dict, policy, snapshot: dict, *, a
 
     if is_halted(conn) or note_staleness(conn, snapshot):
         return []  # receipts above are still settled; nothing new is recorded
+
+    busy = campaign_may_post(tick) if armed else None
+    if _campaign_seen.get(id(conn)) != busy:
+        _campaign_seen[id(conn)] = busy
+        if busy:
+            alert(conn, tick, "campaign", f"the daemon sends nothing: {busy}")
+        else:
+            log("campaign_clear")
+    if busy:
+        return []  # one sender at a time: see campaign_may_post
 
     if armed and dispatcher.outbox_busy(conn):
         return []  # one batch at a time: decide again once it is resolved, so nothing goes out late
