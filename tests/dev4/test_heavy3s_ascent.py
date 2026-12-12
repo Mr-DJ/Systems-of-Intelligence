@@ -45,7 +45,7 @@ def test_mk1_is_still_the_default_vehicle():
 @pytest.mark.parametrize("wind", [0.0, 25.0])
 def test_8t_reaches_orbit_with_transfer_dv_under_stage_dispersion(wind):
     for seed in range(6):
-        res = _fly(payload=8.0, seed=seed, live_shear=wind, stage_disp=0.03)
+        res = _fly(payload=8.0, seed=seed, live_shear=wind, stage_disp=0.05)
         assert res["outcome"] == "orbit_achieved", res
         assert res["stage"] == 2
         assert res["peri_km"] >= 145.0 and res["ecc"] < 0.22
