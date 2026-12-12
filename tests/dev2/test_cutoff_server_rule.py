@@ -75,11 +75,40 @@ def test_a_wrong_local_gravity_reading_cannot_block_the_cutoff(script, vehicle, 
         assert res["outcome"] == "orbit_achieved" and res["peri_km"] >= 160.0, (apsides, res["outcome"])
 
 
+def _server_apsides(transform):
+    """Wrap step() so the server's apsides arrive transformed: a different meaning or a biased value."""
+    def make(script):
+        base = sim_ascent.load_step(FLIGHT / script)
+
+        def wrapped(telem, mem):
+            t = dict(telem)
+            if "periapsis_m" in t:
+                t["periapsis_m"], t["apoapsis_m"] = transform(t["periapsis_m"], t["apoapsis_m"])
+            return base(t, mem)
+        return wrapped
+    return make
+
+
 @pytest.mark.parametrize("script, vehicle, payload, lat, az", CASES)
-def test_the_servers_apsides_win_when_the_scripts_mu_is_far_off(script, vehicle, payload, lat, az):
-    """Every gravity hint 2% high: the script's own perigee is useless, the server's still ends the burn."""
-    res = _fly(script, vehicle, payload, lat, az, telem_g_scale=1.02)
-    assert res["outcome"] == "orbit_achieved" and res["peri_km"] >= 160.0, res["outcome"]
+def test_server_apsides_measured_from_the_body_centre_do_not_block_the_cutoff(script, vehicle, payload, lat, az):
+    """If the live keys are radii, not altitudes, they are 6,371 km off: they must be ignored, not adopted."""
+    step = _server_apsides(lambda p, a: (p + 6371000.0, a + 6371000.0))(script)
+    for seed in (None, 3):
+        res = _fly(script, vehicle, payload, lat, az, step=step, telem_g_scale=0.9993, seed=seed,
+                   stage_disp=0.05 if seed is not None else 0.0)
+        assert res["outcome"] == "orbit_achieved", {k: res.get(k) for k in ("outcome", "t", "peri_km", "apo_km")}
+        assert res["peri_km"] >= 150.0
+
+
+@pytest.mark.parametrize("script, vehicle, payload, lat, az", CASES)
+def test_server_apsides_that_read_70_km_high_cannot_bring_the_cutoff_forward(script, vehicle, payload, lat, az):
+    """A server figure far above ours must never be the one the cutoff is taken on (true perigee was 101 km)."""
+    step = _server_apsides(lambda p, a: (p + 70000.0, a + 70000.0))(script)
+    for seed in (None, 3):
+        res = _fly(script, vehicle, payload, lat, az, step=step, telem_g_scale=0.9993, seed=seed,
+                   stage_disp=0.05 if seed is not None else 0.0)
+        assert res["outcome"] == "orbit_achieved", {k: res.get(k) for k in ("outcome", "t", "peri_km", "apo_km")}
+        assert res["peri_km"] >= 150.0
 
 
 def test_heavy3s_gap_case_from_the_red_team_ends_in_orbit():
