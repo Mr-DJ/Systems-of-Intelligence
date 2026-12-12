@@ -48,20 +48,16 @@ def apsides(telem):
     a = -mu / (2.0 * en)
     apo = a * (1.0 + ecc) - rb
     peri = a * (1.0 - ecc) - rb
-    # The server judges the orbit on its own apsides, and the live telemetry carries them.
+    # The server judges the orbit on its own apsides, and the live telemetry may carry them. They are used only to
+    # make the cutoff more cautious: when both are within 60 km of ours, take the lower perigee and the higher
+    # apoapsis. A server figure further off is never adopted. Its meaning on the live server is unverified (it
+    # could be measured from the body's centre, or be biased), and adopting it could cut off early or never.
     ps = telem.get("periapsis_m", None)
     pa = telem.get("apoapsis_m", None)
     if ps != None and pa != None:
         if abs(ps - peri) < 60000.0 and abs(pa - apo) < 60000.0:
-            # close to ours: take the lower perigee and the higher apoapsis
             peri = min(peri, ps)
             apo = max(apo, pa)
-        elif ps > 100000.0 and pa >= ps and pa < 100000000.0:
-            # far from ours but a real orbit: ours is the one that is off, so use the server's
-            peri = ps
-            apo = pa
-            ecc = (pa - ps) / (pa + ps + 2.0 * rb)
-        # anything else (zeros, a missing value) is ignored
     return [apo, peri, ecc]
 
 
