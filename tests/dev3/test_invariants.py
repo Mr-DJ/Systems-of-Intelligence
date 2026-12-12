@@ -17,8 +17,8 @@ and the DB. A failing seed reproduces with `-k "seed and <n>]"`.
     8 every posted action validates against the bundled schema
     9 tick_once / send_once never raise
 
-Invariants broken on main are pinned by the xfail tests at the bottom and left out of the per-seed check
-(KNOWN_BROKEN), so the suite stays green and still catches any new break of the others.
+
+
 """
 import asyncio
 import json
@@ -40,7 +40,7 @@ PAD, STOP, FINAL = "earth_kourou", "leo_return", "lunar_orbit"
 STOPPED = ("HOLD", "FAILED", "DEPLOYED")
 
 # Invariants a seed may break because of a bug that is pinned below by an xfail test.
-KNOWN_BROKEN = {3, 4}
+KNOWN_BROKEN = set()
 QUARANTINE_TICKS = 16  # own copy, so a change to dispatcher.QUARANTINE_TICKS is caught, not mirrored
 
 
@@ -432,9 +432,6 @@ class Script:
 LAUNCH = {"assembly_id": "asm-1", "destination_node": STOP, "launch_azimuth_deg": 90.0, "fuel": {"lox": 10.0}}
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: an Earth launch recorded in clear weather is resent after a 5xx/429/"
-                                       "transport error on a later tick without checking the weather again "
-                                       "(fuzz seeds 5, 14, 28, ...)")
 def test_a_launch_retried_after_a_server_error_is_not_posted_into_a_scrub():
     s = Script("m1", "AWAITING_WEATHER", {**LAUNCH, "approved": ["fuel", "launch"]})
     s.tick(10, answer=500)  # clear: launch recorded and posted; the server answers 500 (not queued)
@@ -446,9 +443,6 @@ ONWARD = {**LAUNCH, "onward": {"destination_node": FINAL, "tof_hours": 72.0,
                                "windows": [{"depart_tick": 21, "tof_hours": 70.0}]}, "stopover_tick": 19}
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: an onward burn recorded on its window send tick is resent after a "
-                                       "5xx/429/transport error on the next tick, so it executes one tick late "
-                                       "(fuzz seeds 8, 31, 76, ...)")
 def test_an_onward_burn_retried_after_a_server_error_is_not_posted_after_its_window_tick():
     s = Script("m1", "AT_STOPOVER", {**ONWARD, "approved": ["fuel", "launch", "onward"]})
     at_stop = [{"assembly_id": "asm-1", "node_id": STOP, "in_transit": False}]

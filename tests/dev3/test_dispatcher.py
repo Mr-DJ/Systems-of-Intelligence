@@ -240,12 +240,33 @@ def test_an_unsent_batch_that_got_too_old_is_dropped_and_never_sent(db, spec):
 
 
 def test_a_batch_whose_send_keeps_failing_is_given_up_as_unknown_not_sent_late(db, spec):
-    d.enqueue(db, d.build_batch("m", "launch", 10, [BUY], spec))
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
     d.next_to_send(db)                       # attempted: it may have reached the server
     assert d.reconcile(db, 10 + d.STALE_TICKS - 1) == []
-    assert d.next_to_send(db)["key"] == "m:launch:10"            # still retried under the same key
+    assert d.next_to_send(db)["key"] == "m:fuel:10"            # still retried under the same key
     (res,) = d.reconcile(db, 10 + d.STALE_TICKS)
     assert res.outcome == "timeout" and d.next_to_send(db) is None
+
+
+def test_a_launch_or_onward_batch_is_posted_on_its_decision_tick_or_not_at_all(db, spec, stream):
+    for step in d.SAME_TICK_STEPS:
+        stream.pulse(10)
+        d.enqueue(db, d.build_batch("m", step, 10, [BUY], spec))
+        assert d.next_to_send(db)["key"] == f"m:{step}:10"   # posted; say the server answered 503
+        assert d.next_to_send(db)["key"] == f"m:{step}:10"   # same tick: the retry is still allowed
+        stream.pulse(11)
+        assert d.next_to_send(db) is None                    # a tick later: weather / the window may be gone
+        (res,) = d.reconcile(db, 11)
+        assert res.outcome == "timeout"                      # it may have run: unknown, never resent
+        db.execute("DELETE FROM actions_sent"); db.execute("DELETE FROM stream_packets"); db.commit()
+
+
+def test_a_launch_batch_never_posted_in_its_tick_is_dropped_as_stale(db, spec, stream):
+    stream.pulse(11)
+    d.enqueue(db, d.build_batch("m", "launch", 10, [BUY], spec))
+    assert d.next_to_send(db) is None
+    (res,) = d.reconcile(db, 11)
+    assert res.outcome == "stale"
 
 
 def test_after_a_timeout_nothing_is_sent_until_late_receipts_can_no_longer_arrive(db, spec, stream):
