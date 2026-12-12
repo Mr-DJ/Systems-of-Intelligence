@@ -372,3 +372,24 @@ def test_two_binds_of_one_program_each_take_the_receipt_naming_their_own_assembl
     assert d.validate_action(bind_a, spec) == []
     for_b = {"ok": True, "queued": False, "summary": "bound Edge Site Autonomy 'fdir' (edge-9) to asm-2"}
     assert d._fits(bind_b, for_b) and not d._fits(bind_a, for_b)
+
+
+def test_an_id_only_matches_whole_not_as_a_prefix():
+    bind = {"kind": "bind_site_autonomy", "assembly_id": "asm-3696", "program_id": "edge-9"}
+    other = {"ok": True, "queued": False, "summary": "bound Edge Site Autonomy 'fdir' (edge-9) to asm-36968"}
+    mine = {"ok": True, "queued": False, "summary": "bound Edge Site Autonomy 'fdir' (edge-9) to asm-3696 at leo"}
+    assert not d._fits(bind, other) and d._fits(bind, mine)
+
+
+def test_a_failure_that_names_someone_elses_assembly_is_not_ours():
+    refuel = {"kind": "refuel_assembly", "assembly_id": "asm-1", "lox_tonnes": 5.0}
+    assert d._fits(refuel, {"ok": False, "queued": False, "summary": "insufficient lox at earth_andoya"})
+    assert d._fits(refuel, {"ok": False, "queued": False, "summary": "unknown assembly 'asm-1'"})
+    assert not d._fits(refuel, {"ok": False, "queued": False, "summary": "unknown assembly 'asm-777'"})
+
+
+def test_a_row_with_broken_stored_json_does_not_crash_the_outbox(db, spec):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    with db:
+        db.execute("UPDATE actions_sent SET http_status = 200, response_json = '{\"response\": \"cut off'")
+    assert d.outbox_busy(db) is True and d.next_to_send(db) is None

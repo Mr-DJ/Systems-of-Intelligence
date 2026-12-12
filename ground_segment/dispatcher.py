@@ -190,7 +190,7 @@ def stream_tick(conn: sqlite3.Connection) -> int | None:
 # A sent batch that still holds the outbox. One whose actions were all acknowledged and that only waits
 # for a comms pass ("accepted") does not: its execution receipts are matched later, by tick and order.
 _HOLDS_OUTBOX = ("http_status = 200 AND outcome IS NULL "
-                 "AND COALESCE(json_extract(response_json, '$.accepted'), 0) = 0")
+                 "AND COALESCE(CASE WHEN json_valid(response_json) THEN json_extract(response_json, '$.accepted') END, 0) = 0")
 
 
 def next_to_send(conn: sqlite3.Connection) -> dict | None:
@@ -258,7 +258,8 @@ def _wording(action: dict) -> str | None:
     None = wording not known (launches report "ORBIT ACHIEVED (flt-...)" with no assembly id)."""
     def any_of(*names):
         found = [re.escape(str(action[n])) for n in names if action.get(n)]
-        return "(" + "|".join(found) + ")" if found else None
+        # (?![\w-]): the id must end there, so asm-3696 does not match a receipt about asm-36968
+        return "(" + "|".join(found) + r")(?![\w-])" if found else None
     kind = action.get("kind")
     if kind == "spot_trade" and (what := any_of("commodity")):
         return rf"\b(bought|sold)\b.*\b{what}\b"
@@ -274,8 +275,14 @@ def _wording(action: dict) -> str | None:
 def _fits(action: dict, receipt: dict) -> bool:
     """Could this receipt be the answer to this action? Failures and queue notices have free wording,
     so those are taken by order."""
-    if not receipt["ok"] or receipt["queued"]:
+    if receipt["queued"]:
         return True
+    if not receipt["ok"]:
+        # A failure has free wording, so it is taken by order, unless it names an id that is not ours.
+        named = set(re.findall(r"\b(?:asm|kit|gnc|edge|bp)[-_][\w-]+", receipt["summary"] or ""))
+        ours = {str(v) for v in action.values() if isinstance(v, str)} | {k for v in action.values()
+                                                                        if isinstance(v, list) for k in map(str, v)}
+        return not named or bool(named & ours)
     wording = _wording(action)
     return wording is None or re.search(wording, receipt["summary"] or "", re.IGNORECASE) is not None
 
@@ -313,7 +320,7 @@ def outbox_busy(conn: sqlite3.Connection) -> bool:
     """True while a recorded batch is unsent or waits for its first receipts. New decisions wait, so
     none goes out late. A batch that is only waiting for a comms pass does not count."""
     return conn.execute("SELECT 1 FROM actions_sent WHERE outcome IS NULL AND (http_status IS NULL OR "
-                        "COALESCE(json_extract(response_json, '$.accepted'), 0) = 0)").fetchone() is not None
+                        "COALESCE(CASE WHEN json_valid(response_json) THEN json_extract(response_json, '$.accepted') END, 0) = 0)").fetchone() is not None
 
 
 def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = RECEIPT_TIMEOUT_TICKS) -> list[Resolved]:
