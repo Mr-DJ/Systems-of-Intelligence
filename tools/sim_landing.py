@@ -15,8 +15,9 @@ What the spec does not say, so the sweep covers a range instead of trusting one 
   * Whether `m_prop_s1_t` in A_ref = clamp(6.5 + 0.045 * m_prop_s1_t, 7, 28) is the stage's design load
     (410 t -> 24.95 m^2, --area design) or the fuel left (about 7.8 m^2, --area fuel). Both are swept.
   * Whether `load` counts drag. This sim counts thrust + drag (the stricter reading).
-The sweep gates on the design-load reading with drag x0.8 / x1.0 / x1.2. The fuel-left reading is flown too and
-printed as "info": with 28 t at separation it leaves too little drag to stay under 72 kPa from a real ascent.
+The sweep gates on the design-load reading with drag x0.8 / x1.0 / x1.2 for every start. The fuel-left reading
+is gated from flight_sw/ascent_v3.py (48 t Stage 1 reserve), which keeps enough fuel to brake without the drag.
+From ascent_v2.py (28 t) and the lighter stand starts that reading cannot be flown; those cells print as "info".
 Treat results as a filter before the paid stand, not as proof. This tool never calls the Space Race API.
 """
 from __future__ import annotations
@@ -208,41 +209,47 @@ def fly(step, init=None, lat=asc.HOME_LAT, az=90.0, elev=asc.HOME_ELEV, v_rot=No
 # ---------- gate matrix ----------
 
 STAND_FUELS = (15.0, 28.0, 45.0)
-ASCENT_CASES = ((-20.0, 0.0), (-20.0, 13.5), (30.0, 13.5), (90.0, 13.5))  # (azimuth deg, payload t)
+# (ascent script, azimuth deg, payload t, gate the fuel-left reading too)
+ASCENT_STARTS = (("ascent_v3.py", -20.0, 0.0, True), ("ascent_v3.py", -20.0, 12.5, True),
+                 ("ascent_v3.py", 30.0, 12.5, True), ("ascent_v3.py", 90.0, 12.5, True),
+                 ("ascent_v2.py", -20.0, 0.0, False), ("ascent_v2.py", -20.0, 13.5, False))
 AREA_MODES = ("design", "fuel")
-# (label, area_mode, drag scale, counts for the gate)
-DRAG_CASES = (("area=design", "design", 1.0, True), ("area=design drag x0.8", "design", 0.8, True),
-              ("area=design drag x1.2", "design", 1.2, True), ("area=fuel", "fuel", 1.0, False))
+# (label, area_mode, drag scale)
+DRAG_CASES = (("area=design", "design", 1.0), ("area=design drag x0.8", "design", 0.8),
+              ("area=design drag x1.2", "design", 1.2), ("area=fuel", "fuel", 1.0))
 
 
-def sweep(script, seeds=50, ascent_script=None, loader=None):
+def sweep(script, seeds=50, loader=None):
     """Fly the gate matrix. Returns one dict per cell: name, gate, n, success (0..1), outcomes, worst-case numbers.
 
+    Starts: the stand's standalone default with 15 / 28 / 45 t of fuel, and real stage_sep states from
+    flight_sw/ascent_v3.py (48 t reserve) and ascent_v2.py (28 t reserve). The design-load reading of A_ref is
+    always gated; the fuel-left reading is gated only where the start keeps enough fuel for it (ascent_v3).
     `loader(path)` builds step(); tools/sim_preflight.py passes its VM-builtins-only sandbox loader.
     """
-    loader = loader or load_step
     script = Path(script)
-    ascent_script = Path(ascent_script) if ascent_script else ROOT / "flight_sw" / "ascent_v2.py"
-    starts = [(f"stand fuel={f:g}t", 90.0, [dict(fuel_t=f)] * seeds) for f in STAND_FUELS]
-    for az, payload in ASCENT_CASES:
+    loader = loader or load_step
+    starts = [(f"stand fuel={f:g}t", 90.0, [dict(fuel_t=f)] * seeds, False) for f in STAND_FUELS]
+    for name, az, payload, gate_fuel in ASCENT_STARTS:
         seps = []
         for sd in range(seeds):
-            res = asc.fly(asc.load_step(ascent_script), az=az, payload=payload, seed=sd)
+            res = asc.fly(asc.load_step(ROOT / "flight_sw" / name), az=az, payload=payload, seed=sd)
             if res.get("sep_state"):
                 seps.append(res["sep_state"])
         if seps:
-            starts.append((f"ascent az={az:g} payload={payload:g}t", az, seps))
+            starts.append((f"{name[:-3]} az={az:g} payload={payload:g}t", az, seps, gate_fuel))
     cells = []
-    for name, az, inits in starts:
-        for label, mode, cd_scale, gate in DRAG_CASES:
+    for name, az, inits, gate_fuel in starts:
+        for label, mode, cd_scale in DRAG_CASES:
             runs = [fly(loader(script), init=init, az=az, seed=sd, area_mode=mode, cd_scale=cd_scale)
                     for sd, init in enumerate(inits)]
             outcomes = {}
             for res in runs:
                 outcomes[res["outcome"]] = outcomes.get(res["outcome"], 0) + 1
             landed = [res for res in runs if res["outcome"] == "landed"]
-            cell = dict(name=f"{name} {label}", gate=gate, n=len(runs), success=len(landed) / len(runs),
-                        outcomes=outcomes, errors=sorted({res["error"] for res in runs if "error" in res}))
+            cell = dict(name=f"{name} {label}", gate=mode == "design" or gate_fuel, n=len(runs),
+                        success=len(landed) / len(runs), outcomes=outcomes,
+                        errors=sorted({res["error"] for res in runs if "error" in res}))
             if landed:
                 cell.update(max_v_touchdown=max(res["v_touchdown"] for res in landed),
                             max_q=max(res["peak_q"] for res in landed), max_g=max(res["peak_g"] for res in landed),
@@ -273,7 +280,7 @@ def main() -> int:
           f"A_ref design {recovery_area(S1['prop']):.2f} m^2")
     if a.sweep:
         ok = True
-        for cell in sweep(a.script, a.seeds, a.from_ascent):
+        for cell in sweep(a.script, a.seeds):
             good = cell["success"] >= a.min_success
             ok = ok and (good or not cell["gate"])
             tag = "ok  " if good else "FAIL" if cell["gate"] else "info"

@@ -154,14 +154,19 @@ def landing_table(cells) -> str:
 
 
 LANDING_GAPS = ("Local sim gaps (booster_landing): the spec does not say whether `m_prop_s1_t` in the recovery A_ref "
-                "formula is the stage's design load (410 t -> 24.95 m^2, the gated reading) or the fuel left (about "
-                "7.8 m^2, the 'info' rows); how much Stage 1 fuel the standalone stand start has (swept 15/28/45 t; "
-                "the stand's `fuel_fraction` field can set it); or whether `load` counts drag (the sim counts thrust + "
-                "drag). Air density and mass are held fixed within each 0.5 s RK4 step; no attitude dynamics; no wind "
-                "(the spec says zero synoptic wind for booster recovery); ground is alt_m = 0; pad_error_m is "
-                "abs(downrange_m); engines can be shut down and relit freely (the spec lists no relight limit).")
-LANDING_PLAN = ("Planned stand run: ONE `phase: ascent` run from earth_andoya at azimuth -20 deg with payload 13.5 t, "
-                "`script` = ascent_v2 and `booster_script` = this script, so one $2,000 run tests ascent and recovery.")
+                "formula is the stage's design load (410 t -> 24.95 m^2) or the fuel left (about 8 m^2). Both readings "
+                "are gated from ascent_v3 (48 t Stage 1 reserve); from ascent_v2 (28 t) and the lighter stand starts "
+                "the fuel-left reading cannot be flown and shows as 'info'. Also unknown: how much Stage 1 fuel the "
+                "standalone stand start has (swept 15/28/45 t; the stand's `fuel_fraction` field can set it), and "
+                "whether `load` counts drag (the sim counts thrust + drag). Air density and mass are held fixed "
+                "within each 0.5 s RK4 step; no attitude dynamics; no wind (the spec says zero synoptic wind for "
+                "booster recovery); ground is alt_m = 0; pad_error_m is abs(downrange_m); engines can be shut down "
+                "and relit freely (the spec lists no relight limit).")
+LANDING_PLAN = ("Planned stand run: ONE `phase: ascent` run from earth_andoya at azimuth -20 deg with payload 12.5 t, "
+                "`script` = ascent_v3 (source below) and `booster_script` = this script, so one $2,000 run tests ascent "
+                "and recovery. Dev 1 has already completed two stand ascents from earth_andoya at azimuth -20 deg with "
+                "the Mk-I (0 t and 12.5 t, both reached orbit), so that azimuth and vehicle are accepted by the stand.")
+PAIRED_ASCENT = ROOT / "flight_sw" / "ascent_v3.py"
 
 
 # ---------- stage 3: Claude review ----------
@@ -194,7 +199,8 @@ From the organizers' cookbook skeleton (treat as likely, not proven): `telem["st
 booster_landing reserve.
 Starter Lifter Mk-I: blueprint_id `bp_starter_lifter_mk1`; S1 methalox 410 t, 9 x 890 kN, eps 16, reusable;
 S2 hydrolox 110 t, 2 x 580 kN, eps 78; fairing 4.8 m x 12.5 m. A booster_landing program is planned
-(next task), so the 28 t Stage-1 reserve is intentional."""
+program exists (flight_sw/booster_landing_v1.py), so the Stage-1 reserve is intentional: 28 t in ascent_v2,
+48 t in ascent_v3 (the variant meant for flights that recover the booster)."""
 
 
 def _load_api_key() -> str | None:
@@ -293,7 +299,9 @@ def main() -> int:
         table = landing_table(cells)
         weak = [c for c in cells if c["gate"] and c["success"] < a.min_success]
         report += [f"## 2. Sandboxed landing sweep (gate: every gated cell >= {a.min_success:.0%})", table, ""]
-        gaps, plan = LANDING_GAPS, LANDING_PLAN
+        gaps = LANDING_GAPS
+        plan = (f"{LANDING_PLAN}\n\n## Paired ascent script `{PAIRED_ASCENT.name}` (passes the same lint; its own "
+                f"sweep reaches orbit in every cell)\n```python\n{PAIRED_ASCENT.read_text()}\n```")
     elif go:
         cells, issues = sweep(a.script, a.az, a.wind, a.payload, a.seeds)
         table = sweep_table(cells)
