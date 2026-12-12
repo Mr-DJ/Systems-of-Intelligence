@@ -307,7 +307,8 @@ def main() -> int:
         table = sweep_table(cells)
         weak = [c for c in cells if c["ok"] / c["n"] < a.min_success]
         report += [f"## 2. Sandboxed sim sweep (gate: every cell >= {a.min_success:.0%})", table, ""]
-        gaps = ("Local sim gaps: fairing mass (2.0 t) and bus mass (1.5 t) are guesses; air density and mass are held "
+        gaps = ("Local sim gaps: fairing mass (1.6 t) and frame mass (4.21 t) are fitted to two stand runs, which the "
+                "sim then reproduces to 0.01 t of Stage 2 propellant; air density and mass are held "
                 "fixed within each 0.5 s RK4 step; no attitude dynamics; active_engines is ignored; the launch "
                 "site is earth_andoya (69.294 N, 18 m, azimuth corridor -20..95 deg); the server may send telem "
                 "keys the sim does not and vice versa.")
