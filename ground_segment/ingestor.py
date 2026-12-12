@@ -1,0 +1,124 @@
+"""Stream recorder: saves every Space Race stream packet to SQLite before the server's 16-tick buffer drops it.
+
+Based on the event cookbook (cookbooks/stream-ingestor). Run:  .venv/bin/python -m ground_segment.ingestor
+Needs SPACERACE_API_URL and SPACERACE_API_TOKEN in the environment (or .env).
+"""
+import asyncio
+import json
+import os
+import sqlite3
+from pathlib import Path
+
+import httpx
+import websockets
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_env() -> None:
+    env = ROOT / ".env"
+    if not env.exists():
+        return
+    for line in env.read_text().splitlines():
+        line = line.split(" #", 1)[0].strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip())
+
+
+def open_db(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.executescript((Path(__file__).parent / "schema.sql").read_text())
+    return conn
+
+
+def persist_packet(conn: sqlite3.Connection, epoch: int, pkt: dict) -> int:
+    seq, tick, kind, data = pkt["seq"], pkt["tick"], pkt["kind"], pkt.get("data", {})
+    with conn:  # one transaction: packet + derived rows + cursor
+        conn.execute(
+            "INSERT OR IGNORE INTO stream_packets (stream_epoch, seq, tick, kind, payload_json) VALUES (?,?,?,?,?)",
+            (epoch, seq, tick, kind, json.dumps(data)),
+        )
+        if kind == "recon_geoscan":
+            for c in data.get("cells", []):
+                conn.execute(
+                    """INSERT OR REPLACE INTO geoscan_cells (body_id, lat_deg, lon_deg, scanned_tick, noise_sigma,
+                       grades_json, terrain_slope_deg, boulder_hazard, horizon_sun_mask) VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (c.get("body_id", data.get("body_id")), c["lat_deg"], c["lon_deg"], c["scanned_tick"],
+                     c.get("noise_sigma"), json.dumps(c.get("grades", {})), c.get("terrain_slope_deg"),
+                     c.get("boulder_hazard"), c.get("horizon_sun_mask")),
+                )
+        elif kind == "flight_playback":
+            conn.execute(
+                """INSERT OR REPLACE INTO flight_logs (flight_id, tick, assembly_id, phase, outcome, diagnostic,
+                   achieved_apoapsis_m, achieved_periapsis_m, payload_json) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (data["id"], data.get("tick", tick), data.get("assembly_id", ""), data.get("phase", ""),
+                 data.get("outcome", ""), data.get("diagnostic", ""), data.get("achieved_apoapsis_m"),
+                 data.get("achieved_periapsis_m"), json.dumps(data)),
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO stream_cursor (id, stream_epoch, last_seq, updated_at) VALUES (1,?,?,CURRENT_TIMESTAMP)",
+            (epoch, seq),
+        )
+    if kind in ("action_receipt", "event", "flight_playback"):
+        print(f"[{kind}] tick={tick} {json.dumps(data)[:240]}")
+    return seq
+
+
+async def backfill_http(client: httpx.AsyncClient, api: str, conn, epoch: int, after_seq: int) -> int:
+    cursor = after_seq
+    while True:
+        r = await client.get(f"{api}/v1/company/stream", params={"after_seq": cursor, "limit": 1000})
+        r.raise_for_status()
+        page = r.json()
+        for pkt in page.get("packets", []):
+            cursor = max(cursor, persist_packet(conn, epoch, pkt))
+        if not page.get("has_more"):
+            return cursor
+
+
+async def run_ingestor() -> None:
+    load_env()
+    api = os.environ["SPACERACE_API_URL"].rstrip("/")
+    ws_base = api.replace("https://", "wss://").replace("http://", "ws://")
+    headers = {"Authorization": f"Bearer {os.environ['SPACERACE_API_TOKEN']}", "Accept-Encoding": "gzip",
+               "X-Spacerace-Source": "daemon"}
+    conn = open_db(os.environ.get("DB_PATH", str(ROOT / "ground_segment.db")))
+    row = conn.execute("SELECT stream_epoch, last_seq FROM stream_cursor WHERE id = 1").fetchone()
+    epoch, last_seq = (row[0], row[1]) if row else (0, 0)
+    backoff = 0.5
+
+    async with httpx.AsyncClient(headers=headers, timeout=15.0) as client:
+        while True:
+            try:
+                tkt = (await client.post(f"{api}/v1/company/ws-ticket")).json()["ticket"]
+                url = f"{ws_base}/ws/company/stream?ticket={tkt}&after_seq={last_seq}"
+                async with websockets.connect(url, ping_interval=20, ping_timeout=20, max_size=None) as ws:
+                    backoff = 0.5
+                    async for raw in ws:
+                        msg = json.loads(raw)
+                        kind = msg.get("kind")
+                        if kind == "hello":
+                            print(f"[hello] epoch={msg['stream_epoch']} latest_seq={msg['latest_seq']} tick={msg.get('current_tick')}")
+                            if msg["stream_epoch"] != epoch or msg["latest_seq"] < last_seq:
+                                print("[ingestor] new stream epoch: replaying from 0")
+                                epoch, last_seq = msg["stream_epoch"], 0
+                                last_seq = await backfill_http(client, api, conn, epoch, 0)
+                            elif msg.get("buffer_evicted_before_seq") is not None:
+                                with conn:
+                                    conn.execute("INSERT INTO stream_gaps (stream_epoch, from_seq, evicted_before_seq) VALUES (?,?,?)",
+                                                 (epoch, last_seq, msg["buffer_evicted_before_seq"]))
+                                print(f"[warn] packets lost before seq={msg['buffer_evicted_before_seq']}")
+                        elif kind == "stream_lagged":
+                            last_seq = await backfill_http(client, api, conn, epoch, last_seq)
+                        elif "seq" in msg:
+                            last_seq = max(last_seq, persist_packet(conn, epoch, msg))
+            except Exception as exc:  # reconnect with capped backoff, fresh ticket each time
+                print(f"[ingestor] reconnecting in {backoff:.1f}s ({exc!r})")
+                await asyncio.sleep(backoff)
+                backoff = min(5.0, backoff * 2.0)
+
+
+if __name__ == "__main__":
+    asyncio.run(run_ingestor())

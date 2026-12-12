@@ -161,3 +161,24 @@ coverage/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# --- Space Race ground segment ---
+# secrets
+.env
+.env.*
+!.env.example
+.mcp.local.json
+spacerace-docs/.mcp.json
+*.pem
+.hackathon-credentials/
+
+# local data
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# python
+.venv/
+__pycache__/
+*.pyc
