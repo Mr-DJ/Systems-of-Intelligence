@@ -437,6 +437,8 @@ def _maintain(s, m, snap, cfg, tick):
     """Between missions: repair worn craft at the destination. Free with a shipyard and parts there."""
     if cfg.repair_below <= 0 or m.get("started"):
         return None
+    if tick > cfg.last_start_tick or sum(1 for x in s["missions"] if x.get("started")) >= cfg.max_missions:
+        return None  # the campaign is over: the daemon's standing orders own repairs from here (tests/dev3)
     if tick - int(s.get("last_repair_tick", -10**9)) < cfg.repair_every_ticks:
         return None
     tel = _fresh_telemetry(snap, tick - TELEMETRY_FRESH_TICKS)

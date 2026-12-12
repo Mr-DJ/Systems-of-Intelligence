@@ -122,6 +122,8 @@ SCENARIOS = [nominal, cme_inbound, loop_a_leak, bus_overheat, latch_up, low_heal
 # Known gaps in programs on main: (program, scenario) -> bug for Dev 2. strict=True, so a fix turns this red
 # until the entry is removed.
 KNOWN_GAPS = {
+    # Bound by hand to a craft at 39% health (735359e); the craft has since failed and been scrapped. Dev 2 to fix or retire.
+    ("site_power_beam_v4_derated.py", "bus_overheat"): "derated program does not shed duty or switch coolant when the bus overheats",
     # PR #112 (not on main yet) keeps the beam on through a CME on purpose, to keep earning; the cookbook says
     # shed load for a CME within 2 ticks. Listed now so main stays green when #112 merges.
     ("site_powersat_v3.py", "seu"): "no edac_scrub at 8+ uncorrected SEUs (live as edge-42049)",
