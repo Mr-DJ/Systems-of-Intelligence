@@ -273,6 +273,8 @@ def main() -> int:
     ap.add_argument("--claude", action="store_true", help="add a Claude Fable 5.2 review (uses API credits)")
     ap.add_argument("--out", type=Path, help="also write the report to this Markdown file")
     a = ap.parse_args()
+    if a.seeds < 1:
+        ap.error("--seeds must be at least 1")
 
     bad_az = [z for z in a.az if not sim_ascent.AZ_MIN <= z <= sim_ascent.AZ_MAX]
     if bad_az:

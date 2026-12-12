@@ -267,6 +267,8 @@ def main() -> int:
     ap.add_argument("--from-ascent", metavar="ASCENT_SCRIPT", help="start from this ascent script's stage_sep state")
     ap.add_argument("--payload", type=float, default=0.0)
     a = ap.parse_args()
+    if a.seeds < 1:
+        ap.error("--seeds must be at least 1")
     print(f"Stage 1: dry {S1['dry']:.2f} t, Isp vac {S1['isp_vac']:.1f} s, {S1['n']} x {S1['f_eng']:.0f} kN, "
           f"A_ref design {recovery_area(S1['prop']):.2f} m^2")
     if a.sweep:
