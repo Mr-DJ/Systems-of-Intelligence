@@ -23,12 +23,14 @@ Mission data (JSON):
   program_id  flight program bound for ascent before launch   optional
   kits        ["kit-..."]                                     carried on the launch, optional
   tof_hours, transfer_mode                                    passed to launch_transit when set
-  onward      {"destination_node", "tof_hours", "transfer_mode"?, "assembly_id"?, "depart_tick"?}
+  onward      {"destination_node", "tof_hours", "transfer_mode"?, "assembly_id"?, "depart_tick"?,
+               "windows"?: [{"depart_tick", "tof_hours"}, ...], "lead_ticks"? (default 1)}
               second leg: `destination_node` above is then a stopover, and this transfer is sent from it.
               craft_program (edge id, optional): bound to the craft at the stopover when the wait for
               depart_tick is 28 ticks or more, so it keeps cool and dodges debris while it waits.
-              `assembly_id`: the craft's id after staging, followed from the burn on. `depart_tick`:
-              the burn is not sent before this tick. The launch then also waits for the "onward" approval, unless stopover_wait_ok is true
+              `assembly_id`: the craft's id after staging, followed from the burn on. `depart_tick` (or
+              `windows`): the burn is sent only `lead_ticks` before a departure tick, never late; when every
+              window is past the mission goes to HOLD. The launch then also waits for the "onward" approval, unless stopover_wait_ok is true
   deploy_kit, deploy_label, site_program                      unpack a kit at the final node, then bind autonomy
   cash_floor  minimum cash to keep                            default CASH_FLOOR
 
@@ -36,6 +38,7 @@ CLI (never sends anything itself; the armed daemon does):
   python -m ground_segment.missions add <mission_id> '<json>'
   python -m ground_segment.missions approve <mission_id> fuel|launch|onward
   python -m ground_segment.missions resume <mission_id>
+  python -m ground_segment.missions windows <mission_id> '[{"depart_tick": N, "tof_hours": H}, ...]'
   python -m ground_segment.missions list
 """
 from __future__ import annotations
@@ -102,6 +105,31 @@ def _craft_id(d: dict) -> str:
     return ((d.get("onward") or {}).get("assembly_id") if d.get("onward_sent") else None) or d["assembly_id"]
 
 
+def _windows(leg: dict) -> list[tuple[int, float]]:
+    """The onward leg's departure windows as (tick to send on, tof_hours), earliest first.
+    `windows` is a list of {"depart_tick", "tof_hours"}; a single `depart_tick` uses the leg's own
+    `tof_hours`. The burn is sent `lead_ticks` (default 1) before the departure tick, because an action
+    posted during one tick executes on the next."""
+    lead = int(leg.get("lead_ticks", 1))
+    if leg.get("windows"):
+        found = [(int(w["depart_tick"]) - lead, float(w["tof_hours"])) for w in leg["windows"]]
+    elif leg.get("depart_tick") is not None:
+        found = [(int(leg["depart_tick"]) - lead, float(leg["tof_hours"]))]
+    else:
+        found = []
+    return sorted(found)
+
+
+def _next_window(leg: dict, tick: int) -> tuple[int, float] | None:
+    return next((w for w in _windows(leg) if w[0] >= tick), None)
+
+
+def window_missed(m: Mission, tick: int) -> bool:
+    """True when a craft at the stopover has departure windows and all of them are past."""
+    leg = m.data.get("onward") or {}
+    return m.state == "AT_STOPOVER" and bool(_windows(leg)) and _next_window(leg, tick) is None
+
+
 def _fuel_actions(d: dict) -> list[dict]:
     actions = []
     for commodity, tonnes in d.get("buy", d.get("fuel", {})).items():
@@ -142,20 +170,24 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
                 launch["transfer_mode"] = d["transfer_mode"]
             return Step("launch", [launch])
     elif m.state == "AT_STOPOVER":
+        leg, tick = d["onward"], snapshot.get("tick", 0)
+        timed = bool(_windows(leg))
+        window = _next_window(leg, tick)  # (tick to send on, tof_hours), or None when every window is past
         # A craft left waiting with no site program overheats and stops dodging debris (our own stream,
         # #41). If the window is still some ticks away, bind one to the craft first. It is a free action.
-        wait = d["onward"].get("depart_tick", 0) - snapshot.get("tick", 0)
+        wait = window[0] - tick if window else 0
         if d.get("craft_program") and not d.get("craft_bind") and wait >= BIND_AT_STOPOVER_MIN_WAIT:
             # the same id the onward burn will address
             return Step("bind-craft", [{"kind": "bind_site_autonomy",
-                                        "assembly_id": d["onward"].get("assembly_id") or d["assembly_id"],
+                                        "assembly_id": leg.get("assembly_id") or d["assembly_id"],
                                         "program_id": d["craft_program"]}])
-        # depart_tick: the transfer window Dev 4's solver found; the server solves its own Lambert at the
-        # tick the burn executes, so it is not sent early.
-        if "onward" in approved and snapshot.get("tick", 0) >= d["onward"].get("depart_tick", 0):
-            leg = d["onward"]  # an orbital transfer: the server wants tof_hours and no azimuth
+        # With a window the burn goes on its tick only: the server solves the transfer at the tick the
+        # burn executes, and one tick late costs more than twice the delta-v (#54). A missed window is
+        # never sent; MissionPolicy holds the mission instead. Without a window it goes at once.
+        if "onward" in approved and (not timed or (window is not None and window[0] == tick)):
             burn = {"kind": "launch_transit", "assembly_id": leg.get("assembly_id") or d["assembly_id"],
-                    "destination_node": leg["destination_node"], "tof_hours": float(leg["tof_hours"])}
+                    "destination_node": leg["destination_node"],
+                    "tof_hours": window[1] if timed else float(leg["tof_hours"])}
             if leg.get("transfer_mode"):
                 burn["transfer_mode"] = leg["transfer_mode"]
             return Step("onward", [burn])
@@ -278,6 +310,18 @@ def approve(conn: sqlite3.Connection, mission_id: str, step: str) -> Mission:
     return m
 
 
+def set_windows(conn: sqlite3.Connection, mission_id: str, windows: list[dict]) -> Mission:
+    """Replace the onward leg's departure windows (after a replan). Works on a HOLD mission too."""
+    m = load(conn, mission_id)
+    if m is None or not m.data.get("onward"):
+        raise ValueError(f"mission {mission_id!r} has no onward leg")
+    if not windows or not all("depart_tick" in w and "tof_hours" in w for w in windows):
+        raise ValueError("each window needs depart_tick and tof_hours")
+    m = replace(m, data={**m.data, "onward": {**m.data["onward"], "windows": list(windows)}})
+    save(conn, m)
+    return m
+
+
 def resume(conn: sqlite3.Connection, mission_id: str) -> Mission:
     """Put a HOLD mission back where it stopped. The step's approval is cleared: a person approves it again."""
     m = load(conn, mission_id)
@@ -310,6 +354,12 @@ class MissionPolicy:
             busy = conn.execute("SELECT 1 FROM actions_sent WHERE mission = ? AND outcome IS NULL",
                                 (m.mission_id,)).fetchone()
             step = None if busy else next_step(moved, snapshot)
+            if not busy and step is None and window_missed(moved, snapshot["tick"]):
+                held = _hold(moved, "the onward window was missed; a late burn is not sent. Replan the "
+                                    "transfer, set onward.windows, then resume")
+                save(conn, held, snapshot["tick"])
+                self._warn_if_stuck_at_stopover(conn, moved, held, snapshot["tick"])
+                continue
             if step:
                 intents.append(Intent(moved.mission_id, step.name, step.actions))
         return intents
@@ -376,6 +426,8 @@ def main(argv: list[str]) -> int:
         m = approve(conn, args[0], args[1])
     elif cmd == "resume":
         m = resume(conn, args[0])
+    elif cmd == "windows":
+        m = set_windows(conn, args[0], json.loads(args[1]))
     elif cmd == "list":
         for row in conn.execute("SELECT mission_id, state, attempts, data_json FROM missions ORDER BY rowid"):
             print(f"{row[0]}  {row[1]}  attempts={row[2]}  {row[3]}")
