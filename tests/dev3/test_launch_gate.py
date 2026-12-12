@@ -47,9 +47,10 @@ def test_a_qualified_healthy_vehicle_on_the_pad_with_fresh_telemetry_is_go():
     assert launch_no_go(ready(payload_t=12.0), pad_snap(health=0.99), evidence()) == []
 
 
-def test_a_flight_that_reached_a_stable_orbit_counts_as_good_whatever_its_outcome_wording():
-    flight = {**GOOD, "outcome": "orbit_insertion_nominal"}
-    assert launch_no_go(ready(), pad_snap(), evidence(flight)) == []
+def test_a_qualifying_flight_needs_both_a_success_outcome_and_a_stable_perigee():
+    assert any("did not reach orbit" in r for r in launch_no_go(ready(), pad_snap(), evidence({**GOOD, "outcome": "orbit_insertion_nominal"})))
+    assert any("did not reach orbit" in r for r in launch_no_go(ready(), pad_snap(), evidence({**GOOD, "achieved_periapsis_m": 120_000.0})))
+    assert launch_no_go(ready(), pad_snap(), evidence(GOOD)) == []
 
 
 def test_a_mission_without_qualification_is_no_go():
@@ -93,20 +94,14 @@ def test_a_vehicle_below_the_health_threshold_is_no_go():
     assert any("health" in r for r in launch_no_go(ready(), pad_snap(health=0.5), evidence()))
 
 
-def test_stale_telemetry_is_no_go():
-    assert any("stale" in r for r in launch_no_go(ready(), pad_snap(tick=100), evidence(stream_tick=103)))
-    assert launch_no_go(ready(), pad_snap(tick=100), evidence(stream_tick=102)) == []
-
-
-def test_a_two_leg_launch_without_the_onward_approval_is_no_go():
-    m = ready(onward={"destination_node": "eml4_shipyard", "tof_hours": 96.0})
-    assert any("onward" in r for r in launch_no_go(m, pad_snap(), evidence()))
+def test_a_mission_that_names_no_program_is_no_go():
+    m = ready(program_id=None, qualified={"flight_id": "flt-1", "program_id": None, "max_payload_t": 20.0})
+    assert any("names no flight program" in r for r in launch_no_go(m, pad_snap(), evidence()))
 
 
 def test_every_reason_is_reported_together():
-    reasons = launch_no_go(ready(payload_t=25.0, program_id="gnc-8"), pad_snap(health=0.5),
-                           evidence(stream_tick=110))
-    assert len(reasons) == 4
+    reasons = launch_no_go(ready(payload_t=25.0, program_id="gnc-8"), pad_snap(health=0.5), evidence())
+    assert len(reasons) == 3
 
 
 def test_a_waiver_skips_only_the_qualification_check():

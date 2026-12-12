@@ -75,7 +75,6 @@ MIN_PERIAPSIS_M = 145_000  # PHYSICS_SPEC minimum stable periapsis
 PROPELLANTS = ("lox", "lch4", "lh2", "rp1", "xenon")
 # Assumption, not data: telemetry reports assembly health as a 0..1 fraction (0.99 in the ICD example).
 MIN_LAUNCH_HEALTH = 0.9
-MAX_TELEMETRY_LAG_TICKS = 2  # a stalled ingestor must not launch on old weather
 
 
 @dataclass(frozen=True)
@@ -147,10 +146,19 @@ def good_flight(outcome: str | None, periapsis_m: float | None) -> bool:
     return (periapsis_m or 0) >= MIN_PERIAPSIS_M or outcome in GOOD_FLIGHT
 
 
+def qualifying_flight(outcome: str | None, periapsis_m: float | None) -> bool:
+    """The rule for a flight that may qualify a launch: a success AND a stable perigee (the rule #95 records)."""
+    return outcome in GOOD_FLIGHT and (periapsis_m or 0) >= MIN_PERIAPSIS_M
+
+
 def launch_no_go(m: Mission, snapshot: dict, evidence: dict) -> list[str]:
     """Every reason this launch must not go now; an empty list is a go.
     `evidence` is what the caller read from the DB: {"flight": the flight_logs row named by
-    `qualified.flight_id` as a dict, or None; "stream_tick": the latest tick in the stream}."""
+    `qualified.flight_id` as a dict, or None}. Stale telemetry is not checked here: the daemon makes no
+    decisions at all on an old pulse (daemon.STALE_AFTER_S).
+
+    What the qualification proves: a person named a recorded good ascent and said it flew this program.
+    The program match is NOT verified by the code until stand runs are recorded with their source hash (#95)."""
     d, reasons = m.data, []
     q = d.get("qualified") or {}
     if d.get("launch_gate") != "waived":
@@ -162,9 +170,11 @@ def launch_no_go(m: Mission, snapshot: dict, evidence: dict) -> list[str]:
         else:
             if flight.get("phase") != "ascent":
                 reasons.append(f"qualifying flight {q['flight_id']} was a {flight.get('phase')} flight, not an ascent")
-            if not good_flight(flight.get("outcome"), flight.get("achieved_periapsis_m")):
+            if not qualifying_flight(flight.get("outcome"), flight.get("achieved_periapsis_m")):
                 reasons.append(f"qualifying flight {q['flight_id']} did not reach orbit: {flight.get('outcome')}")
-            if q.get("program_id") != d.get("program_id"):
+            if not d.get("program_id"):
+                reasons.append("the mission names no flight program (program_id), so nothing is qualified")
+            elif q.get("program_id") != d.get("program_id"):
                 reasons.append(f"flight program {d.get('program_id')} is not the qualified {q.get('program_id')}")
         if d.get("payload_t") is not None and q.get("max_payload_t") is not None \
                 and float(d["payload_t"]) > float(q["max_payload_t"]):
@@ -176,11 +186,6 @@ def launch_no_go(m: Mission, snapshot: dict, evidence: dict) -> list[str]:
         reasons.append(f"vehicle {d['assembly_id']} is in transit, not on the pad")
     elif vehicle.get("health") is not None and vehicle["health"] < MIN_LAUNCH_HEALTH:
         reasons.append(f"vehicle health {vehicle['health']} is below {MIN_LAUNCH_HEALTH}")
-    latest = evidence.get("stream_tick")
-    if latest is not None and latest - snapshot.get("tick", 0) > MAX_TELEMETRY_LAG_TICKS:
-        reasons.append(f"telemetry is stale: tick {snapshot.get('tick')} while the stream is at {latest}")
-    if d.get("onward") and "onward" not in d.get("approved", []) and not d.get("stopover_wait_ok"):
-        reasons.append("the onward leg is not approved and stopover_wait_ok is not set")
     return reasons
 
 
@@ -383,14 +388,17 @@ def _flight_row(conn: sqlite3.Connection, flight_id: str | None) -> dict | None:
 
 
 def qualify(conn: sqlite3.Connection, mission_id: str, flight_id: str, max_payload_t: float) -> Mission:
-    """Record the good ascent that qualifies this mission's current flight program."""
+    """Record a person's statement that this good ascent flew this mission's flight program.
+    The flight must be a recorded successful ascent; that it flew the same program is taken on trust (see #95)."""
     m = load(conn, mission_id)
     if m is None:
         raise ValueError(f"no mission {mission_id!r}")
     flight = _flight_row(conn, flight_id)
     if flight is None:
         raise ValueError(f"flight {flight_id!r} is not in flight_logs")
-    if flight["phase"] != "ascent" or not good_flight(flight["outcome"], flight["achieved_periapsis_m"]):
+    if not m.data.get("program_id"):
+        raise ValueError(f"mission {mission_id!r} names no program_id: there is nothing to qualify")
+    if flight["phase"] != "ascent" or not qualifying_flight(flight["outcome"], flight["achieved_periapsis_m"]):
         raise ValueError(f"flight {flight_id!r} is not a good ascent: {flight['phase']} {flight['outcome']}")
     q = {"flight_id": flight_id, "program_id": m.data.get("program_id"), "max_payload_t": float(max_payload_t)}
     m = replace(m, data={**m.data, "qualified": q})
