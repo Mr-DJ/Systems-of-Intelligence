@@ -6,11 +6,11 @@ Write each person's name next to their role.
 
 | Role | Name | Owns (only this person edits these files) |
 |---|---|---|
-| **Dev 1: Infra & data** | | `ground_segment/ingestor.py`, `ground_segment/schema.sql`, `ground_segment/supervisor.py`, `Dockerfile`, `docker-compose.yml`, `scripts/azure/*` |
-| **Dev 2: Flight software** | | `flight_sw/*`, `tools/sim_ascent.py`, `tools/lint_vm.py` |
-| **Dev 3: Control loop** | | `ground_segment/client.py`, `ground_segment/dispatcher.py`, `ground_segment/daemon.py`, `ground_segment/missions.py` |
-| **Dev 4: Strategy & astro** | | `ground_segment/astro.py`, `ground_segment/lambert.py`, `ground_segment/strategist.py`, `ground_segment/market.py` |
-| **Evaluator** | | `evals/*`, plus review of every pull request (PR) |
+| **Dev 1: Infra & data** | @ducalpha | `ground_segment/ingestor.py`, `ground_segment/schema.sql`, `ground_segment/supervisor.py`, `Dockerfile`, `docker-compose.yml`, `scripts/azure/*` |
+| **Dev 2: Flight software** | @AllenZhaoHang | `flight_sw/*`, `tools/sim_ascent.py`, `tools/lint_vm.py` |
+| **Dev 3: Control loop** | @Mr-DJ | `ground_segment/client.py`, `ground_segment/dispatcher.py`, `ground_segment/daemon.py`, `ground_segment/missions.py` |
+| **Dev 4: Strategy & astro** | @mw2000 | `ground_segment/astro.py`, `ground_segment/lambert.py`, `ground_segment/strategist.py`, `ground_segment/market.py` |
+| **Evaluator** | @SandeepVijayarao | `evals/*`, plus review of every pull request (PR) |
 
 Each person owning their files means no merge conflicts. To change someone else's file, ask them or leave a PR comment.
 
