@@ -162,13 +162,61 @@ def test_a_store_and_forward_receipt_keeps_the_batch_open_until_it_executes(db, 
     d.enqueue(db, d.build_batch("m", "deploy", 10, [REFUEL], spec))
     d.next_to_send(db)
     d.mark_sent(db, "m:deploy:10", 200, {})
-    stream.receipt(11, created_id="qcmd-36974", command_id="qcmd-36974", execute_tick=16)
-    assert d.reconcile(db, 16) == []
+    stream.receipt(11, summary="QUEUED FOR PASS (qcmd-36974)", created_id="qcmd-36974", command_id="qcmd-36974",
+                   execute_tick=16)
+    assert d.reconcile(db, 17) == []                              # the tick passing is not a result
     assert d.next_to_send(db) is None                             # nothing else goes out meanwhile
+    stream.receipt(16, created_id="asm-36975")                    # the execution receipt: no command id
     (res,) = d.reconcile(db, 17)
     assert res.outcome == "done" and res.receipts[0]["queued"] is True
-    assert res.receipts[0]["created_id"] is None                  # a qcmd-* id is never passed on as an assembly id
+    assert res.receipts[0]["created_id"] == "asm-36975"           # the real id, never the qcmd-* one
     assert res.receipts[0]["command_id"] == "qcmd-36974"
+
+
+def test_a_queued_command_that_fails_when_it_runs_fails_the_batch(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "deploy", 10, [REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:deploy:10", 200, {})
+    stream.receipt(11, summary="QUEUED FOR PASS (qcmd-1)", created_id="qcmd-1", command_id="qcmd-1", execute_tick=20)
+    stream.receipt(20, ok=False, summary="unknown assembly 'asm-1'")
+    (res,) = d.reconcile(db, 21)
+    assert res.outcome == "failed" and res.receipts[0]["created_id"] is None
+
+
+def test_a_queued_command_with_no_execution_receipt_ends_as_unknown(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "deploy", 10, [REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:deploy:10", 200, {})
+    stream.receipt(11, summary="QUEUED FOR PASS (qcmd-1)", created_id="qcmd-1", command_id="qcmd-1", execute_tick=20)
+    assert d.reconcile(db, 20 + d.RECEIPT_TIMEOUT_TICKS - 1) == []
+    assert [r.outcome for r in d.reconcile(db, 20 + d.RECEIPT_TIMEOUT_TICKS)] == ["timeout"]
+
+
+def test_an_ok_receipt_about_something_else_is_skipped_not_counted(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY, REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {"queued": 2})
+    stream.receipt(11, summary="bought 414.07t lox at earth_andoya for $55071 ($133/t)")
+    stream.receipt(11, summary="bought 5.00t lh2 at earth_andoya for $2775 ($555/t)")   # a console click
+    assert d.reconcile(db, 11) == []
+    stream.receipt(11, summary="refueled asm-1 at earth_andoya: onboard now 414.07t total")
+    (res,) = d.reconcile(db, 11)
+    assert res.outcome == "done" and "refueled asm-1" in res.receipts[1]["summary"]
+
+
+def test_a_batch_the_server_only_partly_queued_is_failed_without_waiting(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY, REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {"queued": 0, "deduplicated": False})
+    assert db.execute("SELECT outcome FROM actions_sent").fetchone()[0] == "failed"
+    stream.receipt(11)
+    assert d.reconcile(db, 11) == []
+
+
+def test_the_committed_schema_copy_is_used_when_the_download_is_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(d, "SCHEMA_PATH", tmp_path / "missing.json")
+    spec = d.load_spec()
+    assert len(spec["actions"]) == 48 and "lox" in spec["enums"]["commodities"]
 
 
 def test_receipts_from_an_older_stream_epoch_are_not_matched(db, spec, stream):
@@ -179,9 +227,9 @@ def test_receipts_from_an_older_stream_epoch_are_not_matched(db, spec, stream):
     d.next_to_send(db)
     d.mark_sent(db, "m:fuel:10", 200, {})
     assert d.reconcile(db, 11) == []
-    stream.receipt(11, summary="new epoch receipt")
+    stream.receipt(11, summary="bought 414.07t lox at earth_andoya (new epoch)")
     (res,) = d.reconcile(db, 11)
-    assert res.receipts[0]["summary"] == "new epoch receipt"
+    assert "new epoch" in res.receipts[0]["summary"]
 
 
 def test_an_unsent_batch_that_got_too_old_is_dropped_and_never_sent(db, spec):

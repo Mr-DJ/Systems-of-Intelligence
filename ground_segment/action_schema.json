@@ -1,0 +1,734 @@
+{
+ "actions": [
+  {
+   "fields": {
+    "frame": "ModuleKind (frame_*)",
+    "modules": "Vec<ModuleKind>",
+    "name": "string"
+   },
+   "kind": "register_blueprint",
+   "required": [
+    "kind",
+    "name",
+    "frame",
+    "modules"
+   ]
+  },
+  {
+   "fields": {
+    "cargo_capacity_t": "f64?",
+    "fairing": "FairingSpec?",
+    "frame": "ModuleKind? (default frame_launcher)",
+    "heatshield": "HeatshieldSpec?",
+    "modules": "Vec<ModuleKind>?",
+    "name": "string",
+    "radiator_area_m2": "f64?",
+    "solar_area_m2": "f64?",
+    "stages": "Vec<StageSpec>",
+    "vacuum_only": "bool?"
+   },
+   "kind": "design_parametric_vehicle",
+   "required": [
+    "kind",
+    "name"
+   ]
+  },
+  {
+   "fields": {
+    "name": "string",
+    "phase": "FlightPhase",
+    "source": "string (<=24576B, def step(telem, mem): -> dict)"
+   },
+   "kind": "upload_flight_software",
+   "required": [
+    "kind",
+    "name",
+    "phase",
+    "source"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string (asm-* or label)",
+    "phase": "FlightPhase",
+    "program_id": "string (gnc-* or program name)"
+   },
+   "kind": "bind_flight_software",
+   "required": [
+    "kind",
+    "assembly_id",
+    "phase",
+    "program_id"
+   ]
+  },
+  {
+   "fields": {
+    "blueprint_id": "string (bp-* or name)",
+    "insured": "bool (default false; +8% premium, 45% RUD payout)",
+    "label": "string? (<=64 chars; assembly label, or PayloadKit label when packed=true \u2014 echoed in the receipt, usable as kit_id; defaults to blueprint name)",
+    "node_id": "string (Earth spaceport_id or in-space shipyard node)",
+    "packed": "bool (default false; true creates stowed PayloadKit)",
+    "use_local_fabrication": "bool (default false)"
+   },
+   "kind": "build_assembly",
+   "required": [
+    "kind",
+    "blueprint_id",
+    "node_id"
+   ]
+  },
+  {
+   "fields": {
+    "kit_id": "string (kit-* or label)",
+    "label": "string?"
+   },
+   "kind": "deploy_kit",
+   "required": [
+    "kind",
+    "kit_id"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string",
+    "from_assembly_id": "string?",
+    "lch4_tonnes": "f64?",
+    "lh2_tonnes": "f64?",
+    "lox_tonnes": "f64?",
+    "rp1_tonnes": "f64?",
+    "xenon_tonnes": "f64?"
+   },
+   "kind": "refuel_assembly",
+   "required": [
+    "kind",
+    "assembly_id"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string",
+    "duty_cycle": "f64? (0..1.5)",
+    "enabled": "bool?",
+    "extract_target": "Commodity?",
+    "power_beam_target_company": "string?",
+    "power_beam_target_node": "string?",
+    "priority": "u8? (1..5)",
+    "recipe": "string?"
+   },
+   "kind": "set_policy",
+   "required": [
+    "kind",
+    "assembly_id"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string"
+   },
+   "kind": "repair_assembly",
+   "required": [
+    "kind",
+    "assembly_id"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string",
+    "cargo": "BTreeMap<Commodity, f64>?",
+    "destination_node": "string? (target node id such as leo_return; required unless Land Anywhere target_body + target_lat_deg + target_lon_deg targeting is supplied)",
+    "entry_fpa_deg": "f64? (-89..-0.1)",
+    "kits": "Vec<KitId>?",
+    "launch_azimuth_deg": "f64 (REQUIRED for Earth surface launches; must lie within spaceport [min_azimuth_deg, max_azimuth_deg] \u2014 no server auto-azimuth solver)",
+    "target_body": "string?",
+    "target_lat_deg": "f64? (-89.9..89.9)",
+    "target_lon_deg": "f64? (-180..180)",
+    "tof_hours": "f64 (REQUIRED for orbital/inter-body transfers; compute from /v1/catalog J2000 orbital elements \u2014 no server auto-Lambert solver)",
+    "transfer_mode": "hohmann|lambert|fast_burn|low_energy?",
+    "weather_override": "bool? (default false: aborts safely on pad during `scrub`; true: forces liftoff through 1.65x wind shear + stochastic lightning RUD hazard)"
+   },
+   "kind": "launch_transit",
+   "required": [
+    "kind",
+    "assembly_id"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string"
+   },
+   "kind": "scrap_assembly",
+   "required": [
+    "kind",
+    "assembly_id"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string"
+   },
+   "kind": "repack_assembly",
+   "required": [
+    "kind",
+    "assembly_id"
+   ]
+  },
+  {
+   "fields": {
+    "primary_assembly_id": "string",
+    "secondary_assembly_id": "string"
+   },
+   "kind": "dock_assemblies",
+   "required": [
+    "kind",
+    "primary_assembly_id",
+    "secondary_assembly_id"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string"
+   },
+   "kind": "undock_assembly",
+   "required": [
+    "kind",
+    "assembly_id"
+   ]
+  },
+  {
+   "fields": {
+    "from_assembly_id": "string",
+    "lch4_tonnes": "f64?",
+    "lh2_tonnes": "f64?",
+    "lox_tonnes": "f64?",
+    "rp1_tonnes": "f64?",
+    "to_assembly_id": "string",
+    "to_company_id": "string?",
+    "xenon_tonnes": "f64?"
+   },
+   "kind": "transfer_propellant",
+   "required": [
+    "kind",
+    "from_assembly_id",
+    "to_assembly_id"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string",
+    "body_id": "string",
+    "center_lat_deg": "f64",
+    "center_lon_deg": "f64",
+    "radius_deg": "f64? (default 12.0, range 2..25)"
+   },
+   "kind": "scan_surface_swathe",
+   "required": [
+    "kind",
+    "assembly_id",
+    "body_id",
+    "center_lat_deg",
+    "center_lon_deg"
+   ]
+  },
+  {
+   "fields": {
+    "name": "string",
+    "source": "string (<=24576B, def step_site(telem, mem): -> dict)"
+   },
+   "kind": "upload_site_autonomy",
+   "required": [
+    "kind",
+    "name",
+    "source"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string",
+    "program_id": "string (edge-* or name)"
+   },
+   "kind": "bind_site_autonomy",
+   "required": [
+    "kind",
+    "assembly_id",
+    "program_id"
+   ]
+  },
+  {
+   "fields": {
+    "program_id": "string"
+   },
+   "kind": "delete_site_autonomy",
+   "required": [
+    "kind",
+    "program_id"
+   ]
+  },
+  {
+   "fields": {
+    "allow_all_transfers": "bool (default false)",
+    "trusted_companies": "Vec<CompanyId> (default [])"
+   },
+   "kind": "set_trusted_peers",
+   "required": [
+    "kind"
+   ]
+  },
+  {
+   "fields": {
+    "cargo": "BTreeMap<Commodity, f64>",
+    "kits": "Vec<KitId>? (default [])",
+    "node_id": "string",
+    "to_company_id": "string"
+   },
+   "kind": "transfer_cargo",
+   "required": [
+    "kind",
+    "node_id",
+    "to_company_id",
+    "cargo"
+   ]
+  },
+  {
+   "fields": {
+    "from_assembly_id": "string",
+    "kwh": "f64",
+    "to_assembly_id": "string",
+    "to_company_id": "string?"
+   },
+   "kind": "transfer_power",
+   "required": [
+    "kind",
+    "from_assembly_id",
+    "to_assembly_id",
+    "kwh"
+   ]
+  },
+  {
+   "fields": {
+    "listing_id": "string"
+   },
+   "kind": "cancel_listing",
+   "required": [
+    "kind",
+    "listing_id"
+   ]
+  },
+  {
+   "fields": {
+    "contract_id": "string"
+   },
+   "kind": "cancel_p2p_proposal",
+   "required": [
+    "kind",
+    "contract_id"
+   ]
+  },
+  {
+   "fields": {
+    "blueprint_id": "string"
+   },
+   "kind": "delete_blueprint",
+   "required": [
+    "kind",
+    "blueprint_id"
+   ]
+  },
+  {
+   "fields": {
+    "program_id": "string"
+   },
+   "kind": "delete_flight_software",
+   "required": [
+    "kind",
+    "program_id"
+   ]
+  },
+  {
+   "fields": {
+    "amount": "f64"
+   },
+   "kind": "draw_credit",
+   "required": [
+    "kind",
+    "amount"
+   ]
+  },
+  {
+   "fields": {
+    "amount": "f64"
+   },
+   "kind": "repay_credit",
+   "required": [
+    "kind",
+    "amount"
+   ]
+  },
+  {
+   "fields": {
+    "commodity": "Commodity",
+    "delta_tonnes": "f64 (|delta_tonnes| <= 500 t per single spot_trade; split larger orders across multiple actions)",
+    "node_id": "string (Earth spaceport_id or 'earth')"
+   },
+   "kind": "spot_trade",
+   "required": [
+    "kind",
+    "node_id",
+    "commodity",
+    "delta_tonnes"
+   ]
+  },
+  {
+   "fields": {
+    "capacity": "f64",
+    "description": "string",
+    "destination_node": "string?",
+    "node_id": "string",
+    "service_kind": "haulage|power_supply|refining|survey_intel|commodity_supply|launch_rideshare|depot_fuel|software_license",
+    "unit_price": "f64"
+   },
+   "kind": "publish_service_listing",
+   "required": [
+    "kind",
+    "service_kind",
+    "node_id",
+    "unit_price",
+    "capacity",
+    "description"
+   ]
+  },
+  {
+   "fields": {
+    "counterparty_id": "CompanyId",
+    "duration_ticks": "u64",
+    "payment": "f64",
+    "terms": "P2pTerms (6 variants)"
+   },
+   "kind": "propose_p2p_contract",
+   "required": [
+    "kind",
+    "counterparty_id",
+    "terms",
+    "payment",
+    "duration_ticks"
+   ]
+  },
+  {
+   "fields": {
+    "contract_id": "ContractId"
+   },
+   "kind": "accept_p2p_contract",
+   "required": [
+    "kind",
+    "contract_id"
+   ]
+  },
+  {
+   "fields": {
+    "body": "string",
+    "recipient_id": "CompanyId | null (null broadcasts publicly)",
+    "topic": "string"
+   },
+   "kind": "send_comms",
+   "required": [
+    "kind",
+    "recipient_id",
+    "topic",
+    "body"
+   ]
+  },
+  {
+   "fields": {
+    "commodity": "Commodity",
+    "limit_price": "f64",
+    "node_id": "string",
+    "quantity": "f64",
+    "side": "buy|sell",
+    "ttl_ticks": "u64? (default 240, range 1..1000)"
+   },
+   "kind": "post_market_order",
+   "required": [
+    "kind",
+    "node_id",
+    "commodity",
+    "side",
+    "limit_price",
+    "quantity"
+   ]
+  },
+  {
+   "fields": {
+    "order_id": "string"
+   },
+   "kind": "cancel_market_order",
+   "required": [
+    "kind",
+    "order_id"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string",
+    "tariff": "UtilityTariff"
+   },
+   "kind": "set_utility_tariff",
+   "required": [
+    "kind",
+    "assembly_id",
+    "tariff"
+   ]
+  },
+  {
+   "fields": {
+    "depot_assembly_id": "string",
+    "max_unit_price": "f64",
+    "propellant": "BTreeMap<Commodity, f64>",
+    "spacecraft_id": "string"
+   },
+   "kind": "buy_depot_fuel",
+   "required": [
+    "kind",
+    "spacecraft_id",
+    "depot_assembly_id",
+    "propellant",
+    "max_unit_price"
+   ]
+  },
+  {
+   "fields": {
+    "max_kw": "f64 (0 cancels)",
+    "max_price_per_kwh": "f64",
+    "provider_assembly_id": "string",
+    "target_node": "string"
+   },
+   "kind": "subscribe_power_grid",
+   "required": [
+    "kind",
+    "target_node",
+    "provider_assembly_id",
+    "max_kw",
+    "max_price_per_kwh"
+   ]
+  },
+  {
+   "fields": {
+    "blueprint_id": "string",
+    "label": "string?",
+    "max_fee_per_t": "f64",
+    "shipyard_assembly_id": "string"
+   },
+   "kind": "commission_shipyard_build",
+   "required": [
+    "kind",
+    "shipyard_assembly_id",
+    "blueprint_id",
+    "max_fee_per_t"
+   ]
+  },
+  {
+   "fields": {
+    "max_auto_pad_fee": "f64",
+    "max_auto_relay_fee": "f64"
+   },
+   "kind": "set_peering_policy",
+   "required": [
+    "kind",
+    "max_auto_relay_fee",
+    "max_auto_pad_fee"
+   ]
+  },
+  {
+   "fields": {
+    "ask_payout": "f64 (35%..100% of RFP ceiling payout)",
+    "rfp_id": "string"
+   },
+   "kind": "submit_rfp_bid",
+   "required": [
+    "kind",
+    "rfp_id",
+    "ask_payout"
+   ]
+  },
+  {
+   "fields": {
+    "duration_ticks": "u64? (default 1200)",
+    "legs": "Vec<ConsortiumLegSpec> (share_bps must sum to 10000)",
+    "sponsor_bounty": "f64? (default 0)",
+    "target_rfp_id": "string?",
+    "title": "string"
+   },
+   "kind": "propose_consortium",
+   "required": [
+    "kind",
+    "title",
+    "legs"
+   ]
+  },
+  {
+   "fields": {
+    "consortium_id": "string",
+    "leg_index": "usize"
+   },
+   "kind": "claim_consortium_leg",
+   "required": [
+    "kind",
+    "consortium_id",
+    "leg_index"
+   ]
+  },
+  {
+   "fields": {
+    "spaceport_id": "string (one of 50 real-world Earth spaceports)",
+    "with_ground_dish": "bool (default false; installs high-gain ground tracking dish)"
+   },
+   "kind": "build_earth_pad",
+   "required": [
+    "kind",
+    "spaceport_id"
+   ]
+  },
+  {
+   "fields": {
+    "dish_peering_fee_usd": "Option<f64>",
+    "launch_fee_usd": "Option<f64>",
+    "public_access": "bool",
+    "spaceport_id": "string"
+   },
+   "kind": "set_earth_pad_tariff",
+   "required": [
+    "kind",
+    "spaceport_id",
+    "public_access"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "Option<AssemblyId>",
+    "cargo": "BTreeMap<Commodity, f64> (default {})",
+    "from_spaceport": "string",
+    "to_spaceport": "string"
+   },
+   "kind": "earth_surface_transfer",
+   "required": [
+    "kind",
+    "from_spaceport",
+    "to_spaceport"
+   ]
+  },
+  {
+   "fields": {
+    "command_id": "string (cmd-*)"
+   },
+   "kind": "cancel_queued_command",
+   "required": [
+    "kind",
+    "command_id"
+   ]
+  },
+  {
+   "fields": {
+    "assembly_id": "string (asm-* or label)",
+    "cargo": "BTreeMap<Commodity, f64>",
+    "destination_node": "string (target orbital catch node, e.g. llo_depot, lunar_gateway, low_mars_orbit)"
+   },
+   "kind": "fire_mass_driver",
+   "required": [
+    "kind",
+    "assembly_id",
+    "destination_node",
+    "cargo"
+   ]
+  }
+ ],
+ "enums": {
+  "commodities": [
+   "regolith",
+   "water_ice",
+   "lox",
+   "lh2",
+   "rp1",
+   "lch4",
+   "xenon",
+   "metals",
+   "silicon",
+   "rare_earths",
+   "refined_rare",
+   "structural_parts",
+   "avionics",
+   "thorium_isotopes",
+   "pgms",
+   "zero_g_semiconductors",
+   "zblan_fiber",
+   "zero_g_biopharma"
+  ],
+  "consortium_leg_kinds": [
+   "commodity_delivery",
+   "sustained_power",
+   "relay_coverage",
+   "body_survey"
+  ],
+  "flight_phases": [
+   "ascent",
+   "booster_landing",
+   "powered_descent",
+   "atmospheric_reentry",
+   "orbital_docking"
+  ],
+  "modules": [
+   "frame_static",
+   "frame_mobile",
+   "frame_orbital",
+   "frame_launcher",
+   "frame_shipyard",
+   "solar_array",
+   "nuclear_core",
+   "battery_bank",
+   "radiator",
+   "power_beamer",
+   "extractor",
+   "processor",
+   "fabricator",
+   "shipyard_core",
+   "thruster",
+   "heavy_booster",
+   "ntp_thruster",
+   "ion_thruster",
+   "cargo_bay",
+   "propellant_tank",
+   "heatshield",
+   "sensor_suite",
+   "comms_relay",
+   "landing_pad",
+   "mass_driver",
+   "compute_cluster",
+   "solar_power_transmitter"
+  ],
+  "order_sides": [
+   "buy",
+   "sell"
+  ],
+  "propellants": [
+   "kerolox",
+   "methalox",
+   "hydrolox",
+   "lh2_ntp",
+   "xenon_hall"
+  ],
+  "service_kinds": [
+   "haulage",
+   "power_supply",
+   "refining",
+   "survey_intel",
+   "commodity_supply",
+   "launch_rideshare",
+   "depot_fuel",
+   "software_license"
+  ],
+  "transfer_modes": [
+   "hohmann",
+   "lambert",
+   "fast_burn",
+   "low_energy"
+  ]
+ },
+ "source": "GET /v1/schema, actions and enums only; refresh with scripts/connect_spacerace.sh then copy"
+}

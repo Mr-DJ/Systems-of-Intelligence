@@ -29,6 +29,10 @@ SPEC = {
 }
 
 
+# Receipt wording as recorded from the live server, for the lox buy and the asm-1 refuel the tests use.
+OK_SUMMARY = "bought 414.07t lox at earth_andoya for $55071 ($133/t); refueled asm-1 at earth_andoya"
+
+
 @pytest.fixture
 def spec():
     return SPEC
@@ -55,7 +59,7 @@ def stream(db):
 
         epoch = 0
 
-        def receipt(self, tick, ok=True, summary="ok", created_id=None, command_id=None, execute_tick=None):
+        def receipt(self, tick, ok=True, summary=OK_SUMMARY, created_id=None, command_id=None, execute_tick=None):
             self.cursor(self.seq + 1)
             with db:
                 db.execute("INSERT INTO action_receipts (stream_epoch, seq, tick, ok, created_id, summary, command_id, "

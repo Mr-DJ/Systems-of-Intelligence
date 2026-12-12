@@ -26,7 +26,7 @@ def set_cursor(db, epoch, seq):
         db.execute("INSERT OR REPLACE INTO stream_cursor (id, stream_epoch, last_seq) VALUES (1, ?, ?)", (epoch, seq))
 
 
-def add_receipt(db, epoch, seq, tick, ok=True, summary="ok"):
+def add_receipt(db, epoch, seq, tick, ok=True, summary="bought 10.00t lox at earth_andoya for $1330 ($133/t)"):
     with db:
         db.execute("INSERT INTO action_receipts (stream_epoch, seq, tick, ok, summary, payload_json) "
                    "VALUES (?,?,?,?,?,'{}')", (epoch, seq, tick, int(ok), summary))
@@ -66,8 +66,6 @@ def test_resend_keeps_key_and_body(db):
     assert json.dumps(first["actions"], sort_keys=True) == json.dumps(again["actions"], sort_keys=True)
 
 
-@pytest.mark.xfail(strict=True, reason=BUG + "reconcile ignores stream_epoch; an old-epoch receipt with a "
-                   "higher seq closes a new batch.")
 def test_old_epoch_receipt_does_not_close_new_batch(db):
     add_receipt(db, 0, 900, 300, ok=False, summary="old epoch")
     set_cursor(db, 1, 50)  # server reset: seq restarted in epoch 1
@@ -76,8 +74,6 @@ def test_old_epoch_receipt_does_not_close_new_batch(db):
     assert outcome(db, key) is None
 
 
-@pytest.mark.xfail(strict=True, reason=BUG + "receipt timeout counts from the decided tick, not the sent tick, "
-                   "so a late-sent batch times out at once and its receipt is credited to the next batch.")
 def test_timeout_counts_from_send_not_decision(db):
     set_cursor(db, 0, 5)
     key = send(db, "buy", 10)  # decided at tick 10, but only sent now, around tick 500
@@ -85,8 +81,6 @@ def test_timeout_counts_from_send_not_decision(db):
     assert outcome(db, key) is None
 
 
-@pytest.mark.xfail(strict=True, reason=BUG + "a deduplicated / queued=0 answer still waits for N receipts and "
-                   "takes someone else's receipt as its own.")
 def test_deduplicated_batch_does_not_claim_foreign_receipt(db):
     set_cursor(db, 0, 5)
     send(db, "buy", 10, response={"queued": 0, "deduplicated": True})

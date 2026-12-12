@@ -49,8 +49,7 @@ FREE_KINDS = {
     "upload_flight_software", "bind_flight_software", "delete_flight_software",
     "upload_site_autonomy", "bind_site_autonomy", "delete_site_autonomy",
     "register_blueprint", "design_parametric_vehicle", "delete_blueprint",
-    "set_policy", "repay_credit", "refuel_assembly", "deploy_kit", "repack_assembly",
-    "dock_assemblies", "undock_assembly", "scan_surface_swathe",
+    "set_policy",
     "cancel_listing", "cancel_market_order", "cancel_p2p_proposal", "cancel_queued_command",
     "set_utility_tariff", "set_earth_pad_tariff", "publish_service_listing",
 }
@@ -136,8 +135,9 @@ class DirectivePolicy:
     executing -> done | failed, from the batch receipts (a timeout is a failure; never resent)
     """
 
-    def __init__(self, spec: dict):
+    def __init__(self, spec: dict, armed: bool = True):
         self.spec = spec
+        self.armed = armed  # dry-run only reports what it would run; it never moves a directive to executing
 
     def decide(self, snapshot: dict, conn: sqlite3.Connection) -> list[Intent]:
         tick, intents = snapshot["tick"], []
@@ -151,7 +151,14 @@ class DirectivePolicy:
                 sent = conn.execute("SELECT outcome FROM actions_sent WHERE idempotency_key = ?",
                                     (dispatcher.idempotency_key(intent.mission, "run", intent.key_tick),)).fetchone()
                 if sent is None:
-                    intents.append(intent)
+                    # Never reached the outbox (crash, or a run that was not armed): check it again first.
+                    verdict = govern(d, snapshot, self.spec)
+                    if verdict.decision == "reject":
+                        self._set(conn, tick, did, "rejected", "reject", f"rejected: {verdict.reason}", finished=True)
+                    elif hold := hold_reason(intent.actions, snapshot):
+                        self._set(conn, tick, did, "approved", "hold", hold)
+                    elif self.armed:
+                        intents.append(intent)
                 elif sent[0] is not None:
                     self._finish(conn, tick, did, sent[0], f"batch {sent[0]} (closed before a restart)")
                 continue
@@ -164,7 +171,8 @@ class DirectivePolicy:
                 self._set(conn, tick, did, "approved", "hold", hold)
             else:
                 who = "approved by a person" if status == "approved" else "approved by the governor"
-                self._set(conn, tick, did, "executing", "approve", f"{who}: {verdict.reason}")
+                if self.armed:
+                    self._set(conn, tick, did, "executing", "approve", f"{who}: {verdict.reason}")
                 intents.append(intent)
         return intents
 
@@ -246,6 +254,9 @@ def tick_once(conn: sqlite3.Connection, spec: dict, policy, snapshot: dict, *, a
                   ("; ".join(r["summary"] or "" for r in res.receipts if not r["ok"]) or "receipts missing"))
         policy.on_resolved(res, conn)
 
+    if armed and dispatcher.outbox_busy(conn):
+        return []  # one batch at a time: decide again once it is resolved, so nothing goes out late
+
     recorded = []
     for intent in policy.decide(snapshot, conn):
         try:
@@ -313,7 +324,7 @@ async def run(policy=None, *, armed: bool | None = None) -> None:
     spec = dispatcher.load_spec()
     client = Client.from_env() if armed else None  # dry-run needs no token and never touches the network
     log("started", armed=armed, action_kinds=len(spec["actions"]))
-    loops = [_tick_loop(conn, spec, policy or Policies(MissionPolicy(), DirectivePolicy(spec)), armed)]
+    loops = [_tick_loop(conn, spec, policy or Policies(MissionPolicy(), DirectivePolicy(spec, armed)), armed)]
     if client:
         loops.append(_send_loop(conn, client))
     tasks = [asyncio.ensure_future(loop) for loop in loops]

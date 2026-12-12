@@ -11,9 +11,12 @@ which `next_to_send()` enforces, and only while this daemon is the ONLY sender o
 console click, an MCP `submit_actions` or a second daemon produces receipts that would be credited to
 our batch. Stop every other sender before arming (TEAM_PLAN one-sender rule).
 
-A store-and-forward receipt (`command_id` set) only says the command was queued for a comms pass. The
-batch stays open until its `execute_tick` has passed, and its `created_id` (a qcmd-* command id, not an
-assembly id) is never passed on.
+A store-and-forward receipt (`command_id` set) only says the command was queued for a comms pass. A
+second receipt, with no command id, arrives at `execute_tick` and carries the real `ok` and
+`created_id`; the batch closes on that one. A qcmd-* id is never passed on as `created_id`.
+
+Where the wording of a receipt is known, an ok receipt must mention what the action was about
+(`_wording`), so a receipt from another sender is skipped instead of counted.
 
 Nothing here touches the network.
 """
@@ -26,7 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA_PATH = ROOT / "spacerace-docs" / "schema.json"
+SCHEMA_PATH = ROOT / "spacerace-docs" / "schema.json"          # live copy, downloaded, not in git
+BUNDLED_SCHEMA_PATH = Path(__file__).parent / "action_schema.json"  # committed copy, ships in the container
 
 MAX_ACTIONS = 64
 MAX_SPOT_TRADE_T = 500.0
@@ -66,8 +70,13 @@ class Resolved:
     receipts: tuple[dict, ...]
 
 
-def load_spec(path: Path | str = SCHEMA_PATH) -> dict:
-    """Read the server's schema.json into {"actions": {kind: {"required", "fields"}}, "enums": {...}}."""
+def load_spec(path: Path | str | None = None) -> dict:
+    """Read the server's action schema into {"actions": {kind: {"required", "fields"}}, "enums": {...}}.
+
+    Uses the downloaded spacerace-docs/schema.json when present, else the copy committed next to this file.
+    """
+    if path is None:
+        path = SCHEMA_PATH if SCHEMA_PATH.exists() else BUNDLED_SCHEMA_PATH
     raw = json.loads(Path(path).read_text())
     actions = {a["kind"]: {"required": [f for f in a["required"] if f != "kind"], "fields": dict(a["fields"])}
                for a in raw["actions"]}
@@ -212,6 +221,11 @@ def mark_sent(conn: sqlite3.Connection, key: str, http_status: int, response) ->
     not from the decision, because a batch can wait behind another one or behind retries.
     """
     outcome = None if http_status == 200 else "failed"
+    if http_status == 200 and isinstance(response, dict) and not response.get("deduplicated"):
+        row = conn.execute("SELECT n_actions FROM actions_sent WHERE idempotency_key = ?", (key,)).fetchone()
+        queued = response.get("queued")
+        if row and isinstance(queued, int) and queued != row[0]:
+            outcome = "failed"  # the server did not queue the whole batch: do not wait for receipts
     stored = json.dumps({"sent_tick": stream_tick(conn), "response": response}, default=str)[:4000]
     with conn:
         conn.execute("UPDATE actions_sent SET http_status = ?, response_json = ?, outcome = ? WHERE idempotency_key = ?",
@@ -224,6 +238,70 @@ def _stored(response_json: str | None) -> dict:
     except ValueError:
         return {}
     return stored if isinstance(stored, dict) else {}
+
+
+def _wording(action: dict) -> str | None:
+    """Regex an ok receipt for this action must match, for the kinds whose wording we have recorded:
+         bought 416.00t lox at earth_andoya for $55440 ($133/t)
+         refueled asm-36958 at earth_andoya: onboard now 520.00t total (...)
+         deployed kit kit-36970 as 'Compute-Station-3' (asm-36975) at sso_polar
+         bound Edge Site Autonomy 'compute_v2' (edge-36950) to asm-36968
+    None = wording not known (launches report "ORBIT ACHIEVED (flt-...)" with no assembly id)."""
+    def any_of(*names):
+        found = [re.escape(str(action[n])) for n in names if action.get(n)]
+        return "(" + "|".join(found) + ")" if found else None
+    kind = action.get("kind")
+    if kind == "spot_trade" and (what := any_of("commodity")):
+        return rf"\b(bought|sold)\b.*\b{what}\b"
+    if kind == "refuel_assembly" and (what := any_of("assembly_id")):
+        return rf"\brefuel\w*\b.*{what}"
+    if kind == "deploy_kit" and (what := any_of("kit_id", "label")):
+        return rf"\bdeployed\b.*{what}"
+    if kind in ("bind_flight_software", "bind_site_autonomy") and (what := any_of("program_id", "assembly_id")):
+        return rf"\bbound\b.*{what}"
+    return None
+
+
+def _fits(action: dict, receipt: dict) -> bool:
+    """Could this receipt be the answer to this action? Failures and queue notices have free wording,
+    so those are taken by order."""
+    if not receipt["ok"] or receipt["queued"]:
+        return True
+    wording = _wording(action)
+    return wording is None or re.search(wording, receipt["summary"] or "", re.IGNORECASE) is not None
+
+
+def match_receipts(actions: list[dict], receipts: list[dict], last_first_tick: int) -> list[dict]:
+    """Pair actions with receipts, in order. `receipts` are in stream order, after the batch was sent.
+
+    Returns one entry per action matched so far. An entry with "pending": True was queued for a comms
+    pass and its execution receipt (same order, tick == execute_tick, no command id) has not arrived.
+    """
+    used, out = set(), []
+    for r in receipts:
+        if len(out) == len(actions):
+            break
+        action = actions[len(out)]
+        if r["seq"] in used or r["tick"] > last_first_tick or not _fits(action, r):
+            continue
+        used.add(r["seq"])
+        if not r["queued"]:
+            out.append({**r, "pending": False})
+            continue
+        ran = next((x for x in receipts if x["seq"] > r["seq"] and x["seq"] not in used and not x["queued"]
+                    and x["tick"] == r["execute_tick"] and _fits(action, x)), None)
+        if ran is None:
+            out.append({**r, "created_id": None, "pending": True})
+        else:
+            used.add(ran["seq"])
+            out.append({**ran, "queued": True, "command_id": r["command_id"], "execute_tick": r["execute_tick"],
+                        "pending": False})
+    return out
+
+
+def outbox_busy(conn: sqlite3.Connection) -> bool:
+    """True while any recorded batch is unresolved. New decisions wait, so none goes out late."""
+    return conn.execute("SELECT 1 FROM actions_sent WHERE outcome IS NULL").fetchone() is not None
 
 
 def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = RECEIPT_TIMEOUT_TICKS) -> list[Resolved]:
@@ -240,10 +318,11 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
         resolved.append(Resolved(key, mission, step, "stale", ()))
     epoch = _stream_cursor(conn)[0]
     rows = conn.execute(
-        "SELECT idempotency_key, mission, step, tick, after_seq, n_actions, response_json FROM actions_sent "
+        "SELECT idempotency_key, mission, step, tick, after_seq, actions_json, response_json FROM actions_sent "
         "WHERE http_status = 200 AND outcome IS NULL ORDER BY rowid"
     ).fetchall()
-    for key, mission, step, tick, after_seq, n, response_json in rows:
+    for key, mission, step, tick, after_seq, actions_json, response_json in rows:
+        actions = json.loads(actions_json)
         stored = _stored(response_json)
         sent_tick, sent_tick_exact = stored.get("sent_tick"), not stored.get("sent_tick_late")
         if sent_tick is None:  # no stream tick was known at send time: count from the first tick seen since
@@ -253,28 +332,28 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
                 conn.execute("UPDATE actions_sent SET response_json = ? WHERE idempotency_key = ?", (response_json, key))
         # Actions run at the next tick boundary, which narrows whose receipts these can be:
         #  * a fresh batch cannot have receipts from before it was sent;
-        #  * a deduplicated answer means the server already had this key, so its receipts are due
-        #    by now; anything later belongs to someone else.
+        #  * a deduplicated answer means the server already had this key, so its first receipts are
+        #    due by now; anything later belongs to someone else.
         deduplicated = isinstance(stored.get("response"), dict) and bool(stored["response"].get("deduplicated"))
         first_tick = sent_tick if sent_tick_exact and not deduplicated else 0
-        last_tick = sent_tick + DEDUP_RECEIPT_TICKS if deduplicated else 2**62
-        receipts = [
-            # A queued command's created_id is a qcmd-* id, not the thing it will create: don't pass it on.
+        last_first_tick = sent_tick + DEDUP_RECEIPT_TICKS if deduplicated else 2**62
+        candidates = [
             {"seq": r[0], "tick": r[1], "ok": bool(r[2]), "created_id": None if r[5] else r[3], "summary": r[4],
              "command_id": r[5], "queued": bool(r[5]), "execute_tick": r[6]}
             for r in conn.execute(
                 "SELECT seq, tick, ok, created_id, summary, command_id, execute_tick FROM action_receipts "
-                "WHERE stream_epoch = ? AND seq > ? AND tick BETWEEN ? AND ? ORDER BY seq LIMIT ?",
-                (epoch, after_seq or 0, first_tick, last_tick, n))
+                "WHERE stream_epoch = ? AND seq > ? AND tick >= ? ORDER BY seq LIMIT 2000",
+                (epoch, after_seq or 0, first_tick))
         ]
-        if len(receipts) == n:
-            if not all(r["ok"] for r in receipts):
-                outcome = "failed"
-            else:
-                runs_at = [r["execute_tick"] or r["tick"] for r in receipts if r["queued"]]
-                if runs_at and current_tick <= max(runs_at):
-                    continue  # queued for a comms pass: not executed yet
-                outcome = "done"
+        receipts = match_receipts(actions, candidates, last_first_tick)
+        waiting = [r for r in receipts if r["pending"]]
+        if len(receipts) == len(actions) and not waiting:
+            outcome = "done" if all(r["ok"] for r in receipts) else "failed"
+        elif len(receipts) == len(actions):
+            # Queued for a comms pass: wait for the execution receipt, then give up as "unknown".
+            if current_tick - max(r["execute_tick"] or r["tick"] for r in waiting) < timeout_ticks:
+                continue
+            outcome = "timeout"
         elif current_tick - sent_tick >= timeout_ticks:
             outcome = "timeout"
         else:

@@ -46,6 +46,7 @@ MISSING_ASSEMBLY_TICKS = 40
 PAID_STEPS = ("fuel", "launch")
 ACTIVE = ("PLANNED", "FUELED", "AWAITING_WEATHER", "LAUNCHED", "IN_TRANSIT", "ARRIVED")
 GOOD_FLIGHT = ("success", "orbit_achieved")
+MIN_PERIAPSIS_M = 145_000  # PHYSICS_SPEC minimum stable periapsis
 PROPELLANTS = ("lox", "lch4", "lh2", "rp1", "xenon")
 
 
@@ -274,9 +275,13 @@ class MissionPolicy:
     def _flight_outcome(conn: sqlite3.Connection, m: Mission) -> str | None:
         if m.state not in ("LAUNCHED", "IN_TRANSIT") or m.data.get("launched_tick") is None:
             return None
-        row = conn.execute("SELECT outcome FROM flight_logs WHERE assembly_id = ? AND phase = 'ascent' AND tick >= ? "
-                           "ORDER BY tick DESC LIMIT 1", (m.data["assembly_id"], m.data["launched_tick"])).fetchone()
-        return row[0] if row else None
+        row = conn.execute("SELECT outcome, achieved_periapsis_m FROM flight_logs WHERE assembly_id = ? "
+                           "AND phase = 'ascent' AND tick >= ? ORDER BY tick DESC LIMIT 1",
+                           (m.data["assembly_id"], m.data["launched_tick"])).fetchone()
+        if row is None:
+            return None
+        # The docs list no failure strings, so a stable orbit counts as success whatever the wording.
+        return GOOD_FLIGHT[0] if (row[1] or 0) >= MIN_PERIAPSIS_M else row[0]
 
 
 def main(argv: list[str]) -> int:

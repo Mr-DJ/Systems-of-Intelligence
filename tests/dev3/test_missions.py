@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -269,7 +270,7 @@ class Ground:
 
         def handler(req):
             self.posted.append(req.read())
-            return httpx.Response(200, json={"ok": True, "queued": 1})
+            return httpx.Response(200, json={"ok": True, "queued": len(json.loads(self.posted[-1])["actions"])})
         asyncio.run(daemon.send_once(self.db, client(handler)))
         return keys
 
@@ -285,8 +286,8 @@ def test_a_mission_runs_from_planned_to_deployed_on_pulses_and_receipts(db, stre
     ms.approve(db, "m1", "fuel")
     ms.approve(db, "m1", "launch")
     assert g.tick(11) == ["m1:fuel:11"]
-    stream.receipt(12, summary="Bought 10 t lox")
-    stream.receipt(12, summary="Refueled")
+    stream.receipt(12, summary="bought 10.00t lox at earth_kourou for $1330 ($133/t)")
+    stream.receipt(12, summary="refueled asm-1 at earth_kourou: onboard now 10.00t total")
     assert g.tick(12) == ["m1:launch:12"]  # fuel done -> FUELED -> AWAITING_WEATHER -> clear: launch
     assert g.state() == "AWAITING_WEATHER"
     assert g.tick(13) == []  # the launch batch is still waiting for its receipt
@@ -295,10 +296,10 @@ def test_a_mission_runs_from_planned_to_deployed_on_pulses_and_receipts(db, stre
     m = ms.load(db, "m1")
     assert m.state == "IN_TRANSIT" and m.data["transit_id"] == "tr-1" and m.data["launched_tick"] == 14
     assert g.tick(16, assemblies=[asm()]) == ["m1:deploy:16"] and g.state() == "ARRIVED"
-    stream.receipt(18, summary="Deployed")
+    stream.receipt(18, summary="deployed kit kit-a as 'Site-1' (asm-9) at leo_return")
     site = {"assembly_id": "asm-9", "label": "Site-1", "node_id": "leo_return", "in_transit": False}
     assert g.tick(18, assemblies=[asm(), site]) == ["m1:bind-site:18"]
-    stream.receipt(19, summary="Bound")
+    stream.receipt(19, summary="bound Edge Site Autonomy 'edge-1' (edge-36950) to asm-9")
     g.tick(19, assemblies=[asm(), site])
     assert g.state() == "DEPLOYED"
     assert len(g.posted) == 4

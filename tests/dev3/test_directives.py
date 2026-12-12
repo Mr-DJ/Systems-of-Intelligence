@@ -33,11 +33,11 @@ def test_governor_rejects_a_weather_override_launch(spec):
 
 
 def test_governor_approves_free_actions_on_its_own(spec):
-    assert daemon.govern(row([SELL, REFUEL]), RICH, spec).decision == "approve"
+    assert daemon.govern(row([SELL]), RICH, spec).decision == "approve"
 
 
 def test_governor_sends_anything_that_spends_money_to_a_person(spec):
-    for actions in ([BUY], [LAUNCH], [REFUEL, BUY]):
+    for actions in ([BUY], [LAUNCH], [REFUEL], [SELL, REFUEL]):
         verdict = daemon.govern(row(actions), RICH, spec)
         assert verdict.decision == "needs_human" and "person must approve" in verdict.reason
 
@@ -159,3 +159,31 @@ def test_the_default_policy_runs_directives_and_ignores_them_in_missions(db, spe
     stream.receipt(11)
     daemon.tick_once(db, spec, policy, {**RICH, "tick": 11}, armed=True)
     assert status(db, d) == "done"
+
+
+def test_a_dry_run_never_moves_an_approved_directive_to_executing(db, spec):
+    d = propose(db, [LAUNCH])
+    with db:
+        db.execute("UPDATE directives SET status = 'approved' WHERE id = ?", (d,))
+    policy = daemon.DirectivePolicy(spec, armed=False)
+    assert daemon.tick_once(db, spec, policy, RICH, armed=False) == []
+    assert status(db, d) == "approved"
+
+
+def test_a_directive_that_never_reached_the_outbox_is_checked_again_before_it_is_sent(db, spec):
+    d = propose(db, [LAUNCH])
+    with db:
+        db.execute("UPDATE directives SET status = 'executing' WHERE id = ?", (d,))   # left over from an unarmed run
+    storm = {**RICH, "tick": 900, "cash": 0.0, "home_weather": {"clearance": "scrub"}}
+    assert daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), storm, armed=True) == []
+    assert status(db, d) == "approved" and db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 0
+    assert daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), {**RICH, "tick": 901}, armed=True) == [f"directive-{d}:run:5"]
+
+
+def test_new_decisions_wait_while_a_batch_is_unresolved(db, spec):
+    first, second = propose(db, [SELL]), propose(db, [SELL], created_tick=6)
+    policy = daemon.DirectivePolicy(spec)
+    assert len(daemon.tick_once(db, spec, policy, RICH, armed=True)) == 2
+    third = propose(db, [SELL], created_tick=7)
+    assert daemon.tick_once(db, spec, policy, {**RICH, "tick": 11}, armed=True) == []
+    assert status(db, third) == "pending"
