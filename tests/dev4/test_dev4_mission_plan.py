@@ -104,9 +104,11 @@ def test_mission_json_is_accepted_by_the_control_loop(eml4_windows):
         conn.close()
     assert added.state == "PLANNED"
     at_stop = Mission("plan-a", "AT_STOPOVER", {**added.data, "approved": ["onward"]})
-    snap = {"tick": w.depart_tick - 1, "cash": 5e6, "home_weather": {"clearance": "clear"}, "assemblies": []}
-    assert next_step(at_stop, snap) is None  # not sent before the window
-    burn = next_step(at_stop, {**snap, "tick": w.depart_tick}).actions[0]
+    # Since #78 the burn is SENT lead_ticks (default 1) before depart_tick, so it EXECUTES on depart_tick.
+    snap = {"tick": w.depart_tick - 2, "cash": 5e6, "home_weather": {"clearance": "clear"}, "assemblies": []}
+    assert next_step(at_stop, snap) is None  # not sent before the send tick
+    assert next_step(at_stop, {**snap, "tick": w.depart_tick}) is None  # never sent late
+    burn = next_step(at_stop, {**snap, "tick": w.depart_tick - 1}).actions[0]
     assert burn == {"kind": "launch_transit", "assembly_id": "asm-9", "destination_node": "eml4_shipyard",
                     "tof_hours": w.tof_hours, "transfer_mode": "lambert"}
 
