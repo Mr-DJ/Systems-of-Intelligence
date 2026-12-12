@@ -43,6 +43,17 @@ AZIMUTH = -20.0
 # Starter Lifter tanks: S1 410 t methalox (78% lox), S2 110 t hydrolox (85.7% lox)
 LOAD = {"lox": 0.78 * 410 + 0.857 * 110, "lch4": 0.22 * 410, "lh2": 0.143 * 110}
 BUY = {"lox": 416.0, "lch4": 91.0, "lh2": 16.5}   # small margin for LH2 boil-off
+HOME = "earth_andoya"
+SITE_SW = ROOT / "ground" / "flight" / "site_compute_v1.py"
+SITE_NAME = "compute_v1"
+# Compute Station Mk-I: 180 kWe cluster, 3x120 kW ROSA (SSO ~0.9 sunlit), 850 kWh battery, 2x180 kW radiators
+STATION_NAME = "Compute Station Mk-I"
+STATION_FRAME = "frame_orbital"
+STATION_MODULES = ["compute_cluster", "solar_array", "solar_array", "solar_array", "battery_bank", "radiator", "radiator"]
+STATION_MASS = 3.0 + 2.4 + 3 * 0.85 + 2.0 + 2 * 1.0
+STATION_COST = 34000 + 72000 + 3 * 15000 + 16000 + 2 * 9000
+KIT_LABEL = "compute-kit-1"
+STATION_LABEL = "Compute-Station-1"
 
 
 class Mission:
@@ -78,7 +89,11 @@ class Mission:
             return False
         log.info("ACTION %s queued (%d action(s), key=%s, dedup=%s): %s", label, len(actions), key,
                  r.get("deduplicated"), json.dumps([a["kind"] for a in actions]))
+        if r.get("deduplicated") and self.state.get("pending", {}).get("label") == label:
+            after = self.state["pending"]["after_seq"]
         self.pending = {"label": label, "n": len(actions), "after_seq": after, "sent_at": time.time()}
+        self.state["pending"] = self.pending
+        self.save()
         return True
 
     def pending_done(self):
@@ -87,6 +102,7 @@ class Mission:
         rows = self.db.receipts_since(p["after_seq"])
         if len(rows) >= p["n"]:
             self.pending = None
+            self.state.pop("pending", None)
             for seq, tick, ok, summary, cid, _ in rows:
                 log.info("RECEIPT tick=%s ok=%s %s%s", tick, bool(ok), summary, f" (id {cid})" if cid else "")
             return rows
@@ -152,69 +168,107 @@ class Mission:
             return
         self.act()
 
+    # ------------------------------------------------------------ mission script
+    # Each step: (phase, description, builder -> list[actions] or None to wait, idempotency key)
+    def ids(self):
+        return self.state.setdefault("ids", {})
+
+    def steps(self):
+        st = self.state
+        kit = KIT_LABEL
+        return {
+            "software": ("upload ascent guidance %s (validated: local RK4 twin + $2k HITL stand -> 199x205 km "
+                         "orbit, max-Q 26.6 kPa) and bind it to %s" % (PROGRAM_NAME, ASM),
+                         lambda: [{"kind": "upload_flight_software", "name": PROGRAM_NAME, "phase": "ascent",
+                                   "source": FLIGHT_SW.read_text()},
+                                  {"kind": "bind_flight_software", "assembly_id": ASM, "phase": "ascent",
+                                   "program_id": PROGRAM_NAME}], f"m1-sw-{PROGRAM_NAME}", "site_sw"),
+            "site_sw": ("upload compute-station edge autonomy %s (thermal 218..335 K window, brownout guard, "
+                        "SEL/EDAC hygiene)" % SITE_NAME,
+                        lambda: [{"kind": "upload_site_autonomy", "name": SITE_NAME, "source": SITE_SW.read_text()}],
+                        f"m1-site-{SITE_NAME}", "blueprint"),
+            "blueprint": ("register blueprint %s: %s on %s (~%.1f t, ~$%dk import). Orbital compute sells at "
+                          "$620/PFLOP-tick; one 4.5 PFLOP cluster pays back in well under 100 ticks"
+                          % (STATION_NAME, "+".join(STATION_MODULES), STATION_FRAME, STATION_MASS, STATION_COST // 1000),
+                          lambda: [{"kind": "register_blueprint", "name": STATION_NAME, "frame": STATION_FRAME,
+                                    "modules": STATION_MODULES}], "m1-bp-compute-1", "build_kit"),
+            "build_kit": ("build %s as a packed PayloadKit '%s' at Andoya to ride the first launch" % (STATION_NAME, kit),
+                          lambda: [{"kind": "build_assembly", "blueprint_id": self.ids().get("blueprint", STATION_NAME),
+                                    "node_id": HOME, "packed": True, "label": kit}], "m1-kit-1", "buy"),
+            "buy": ("buy propellant at home pad (Andoya prop cost x0.84): " +
+                    ", ".join(f"{k} {v:.1f} t" for k, v in BUY.items()),
+                    lambda: [{"kind": "spot_trade", "node_id": "earth", "commodity": k, "delta_tonnes": v}
+                             for k, v in BUY.items()], "m1-buy-1", "fuel"),
+            "fuel": ("load tanks: " + ", ".join(f"{k} {v:.2f} t" for k, v in LOAD.items()),
+                     lambda: [{"kind": "refuel_assembly", "assembly_id": ASM, "lox_tonnes": round(LOAD["lox"], 2),
+                               "lch4_tonnes": round(LOAD["lch4"], 2), "lh2_tonnes": round(LOAD["lh2"], 2)}],
+                     f"m1-fuel-{st['attempt']}", "await_weather"),
+            "await_weather": ("launch %s -> %s at azimuth %.1f deg carrying kit %s" % (ASM, DEST, AZIMUTH, kit),
+                              self.launch_if_go, f"m1-launch-{st['attempt']}", "flying"),
+            "deploy": ("deploy %s at %s, bind %s, set compute duty 1.0" % (kit, DEST, SITE_NAME),
+                       lambda: [{"kind": "deploy_kit", "kit_id": self.ids().get("build_kit") or kit,
+                                 "label": STATION_LABEL}], "m1-deploy-1", "bind_site"),
+            "bind_site": ("bind %s to %s and enable it" % (SITE_NAME, STATION_LABEL),
+                          lambda: [{"kind": "bind_site_autonomy", "assembly_id": self.ids().get("deploy") or STATION_LABEL,
+                                    "program_id": SITE_NAME},
+                                   {"kind": "set_policy", "assembly_id": self.ids().get("deploy") or STATION_LABEL,
+                                    "enabled": True, "duty_cycle": 1.0}], "m1-bind-1", "operate"),
+        }
+
+    def launch_if_go(self):
+        if self.c.health().get("paused"):
+            return None
+        w = self.weather()
+        if w.get("clearance") == "clear" and (w.get("wind_shear_ms") or 0) < 30:
+            log.info("GO/NO-GO: GO. Andoya weather %s, wind shear %.1f m/s, lightning %.2f", w.get("clearance"),
+                     w.get("wind_shear_ms", 0), w.get("lightning_risk", 0))
+            return [{"kind": "launch_transit", "assembly_id": ASM, "destination_node": DEST,
+                     "launch_azimuth_deg": AZIMUTH, "kits": [self.ids().get("build_kit") or KIT_LABEL]}]
+        if int(time.time()) % 30 == 0:
+            log.info("GO/NO-GO: HOLD. weather %s (wind %.1f m/s, next clear in %s ticks)", w.get("clearance"),
+                     w.get("wind_shear_ms", 0), w.get("next_clear_eta_ticks"))
+        return None
+
     def act(self):
         ph = self.state["phase"]
-        if ph == "software":
-            src = FLIGHT_SW.read_text()
-            log.info("DECISION upload ascent guidance %s (%d bytes; validated in local RK4 twin + HITL stand: "
-                     "199x205 km orbit, max-Q 26.6 kPa) and bind it to %s", PROGRAM_NAME, len(src), ASM)
-            self.send("upload+bind flight software",
-                      [{"kind": "upload_flight_software", "name": PROGRAM_NAME, "phase": "ascent", "source": src},
-                       {"kind": "bind_flight_software", "assembly_id": ASM, "phase": "ascent",
-                        "program_id": PROGRAM_NAME}], f"m1-sw-{PROGRAM_NAME}")
-        elif ph == "buy":
-            log.info("DECISION buy propellant at home pad (Andoya prop cost x0.84): %s",
-                     ", ".join(f"{k} {v:.1f} t" for k, v in BUY.items()))
-            self.send("buy propellant", [{"kind": "spot_trade", "node_id": "earth", "commodity": k,
-                                          "delta_tonnes": v} for k, v in BUY.items()],
-                      f"m1-buy-{self.state['attempt']}")
-        elif ph == "fuel":
-            log.info("DECISION load tanks: %s", ", ".join(f"{k} {v:.2f} t" for k, v in LOAD.items()))
-            self.send("refuel", [{"kind": "refuel_assembly", "assembly_id": ASM,
-                                  "lox_tonnes": round(LOAD["lox"], 2), "lch4_tonnes": round(LOAD["lch4"], 2),
-                                  "lh2_tonnes": round(LOAD["lh2"], 2)}], f"m1-fuel-{self.state['attempt']}")
-        elif ph == "await_weather":
-            w = self.weather()
-            tick = self.who.get("tick")
-            if self.who and self.who.get("tick", 0) == 0 and self.c.health().get("paused"):
+        table = self.steps()
+        if ph in table:
+            desc, build, key, _ = table[ph]
+            actions = build()
+            if not actions:
                 return
-            if w.get("clearance") == "clear" and (w.get("wind_shear_ms") or 0) < 30:
-                log.info("DECISION GO for launch: Andoya weather %s, wind shear %.1f m/s, lightning %.2f. "
-                         "launch_transit %s -> %s at azimuth %.1f deg", w.get("clearance"),
-                         w.get("wind_shear_ms", 0), w.get("lightning_risk", 0), ASM, DEST, AZIMUTH)
-                self.send("launch", [{"kind": "launch_transit", "assembly_id": ASM, "destination_node": DEST,
-                                      "launch_azimuth_deg": AZIMUTH}],
-                          f"m1-launch-{self.state['attempt']}")
-            else:
-                if int(time.time()) % 30 == 0:
-                    log.info("HOLD launch: weather %s (wind %.1f m/s, next clear in %s ticks) at tick %s",
-                             w.get("clearance"), w.get("wind_shear_ms", 0), w.get("next_clear_eta_ticks"), tick)
+            log.info("DECISION %s", desc)
+            self.send(ph, actions, key)
         elif ph == "flying":
             a, _ = self.my_assembly()
             if a and not a.get("in_transit") and a.get("node_id") == DEST:
-                self.goto("orbit", f"{ASM} is at {DEST}")
+                self.goto("deploy", f"{ASM} has arrived at {DEST}")
             elif a and int(time.time()) % 20 == 0:
                 log.info("TRACK %s node=%s in_transit=%s fuel=%.1f t", ASM, a.get("node_id"), a.get("in_transit"),
                          a.get("fuel_t", 0))
-        elif ph == "orbit":
+        elif ph == "operate":
             if int(time.time()) % 60 == 0:
-                a, _ = self.my_assembly()
-                log.info("ORBIT holding. %s", a)
+                pulse = self.db.latest_pulse() or {}
+                log.info("OPERATE tick=%s cash=$%,.0f compute revenue=$%,.0f beamed=$%,.0f assemblies=%s",
+                         pulse.get("tick"), pulse.get("cash", 0), pulse.get("orbital_compute_revenue_usd", 0),
+                         pulse.get("beamed_power_revenue_usd", 0),
+                         [(x.get("label"), x.get("node_id"), x.get("link_tier")) for x in pulse.get("assemblies", [])])
 
     def handle(self, rows):
         ph = self.state["phase"]
         ok = all(bool(r[2]) for r in rows)
-        nxt = {"software": ("buy", "flight software uploaded and bound"),
-               "buy": ("fuel", "propellant purchased"),
-               "fuel": ("await_weather", "tanks loaded; waiting for launch weather"),
-               "await_weather": ("flying", "launch accepted: " + str(rows[-1][3]))}
+        table = self.steps()
         if ok:
-            self.goto(*nxt[ph])
+            cid = next((r[4] for r in reversed(rows) if r[4]), None)
+            if cid:
+                self.ids()[ph] = cid
+            self.state["attempt"] = 1
+            self.goto(table[ph][3], f"{ph} confirmed by receipt" + (f" (created {cid})" if cid else ""))
             return
         self.state["attempt"] += 1
         self.save()
-        if ph in ("software", "buy") or self.state["attempt"] > 6:
-            # never blindly repeat purchases or broken uploads: a human/agent must look
+        if ph in ("buy", "build_kit") or self.state["attempt"] > 6:
+            # never blindly repeat purchases: an engineer/agent must look first
             self.goto("halt", f"{ph} step failed; halting for engineering review")
         else:
             log.error("%s step failed (attempt %d); retrying in 30 s", ph, self.state["attempt"])

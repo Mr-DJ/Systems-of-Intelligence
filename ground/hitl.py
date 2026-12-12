@@ -9,6 +9,8 @@ def main(src_path, az=-20.0, booster=None):
     c, db = Client(), DB()
     body = {"blueprint_id": "bp_starter_lifter_mk1", "phase": "ascent", "spaceport_id": "earth_andoya",
             "launch_azimuth_deg": az, "script": Path(src_path).read_text()}
+    if len(sys.argv) > 4:
+        body["payload_mass_t"] = float(sys.argv[4])
     if booster:
         body["booster_script"] = Path(booster).read_text()
     try:
