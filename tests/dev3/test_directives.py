@@ -89,19 +89,30 @@ def test_an_invalid_directive_is_rejected_with_its_reason(db, spec):
     assert db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 0
 
 
-def test_a_human_approved_launch_is_held_for_cash_and_weather_then_sent(db, spec):
-    d = propose(db, [LAUNCH])
+def test_a_human_approved_purchase_is_held_for_cash_then_sent(db, spec):
+    d = propose(db, [BUY])
     policy = daemon.DirectivePolicy(spec)
     daemon.tick_once(db, spec, policy, RICH, armed=True)
     with db:
         db.execute("UPDATE directives SET status = 'approved' WHERE id = ?", (d,))
     assert daemon.tick_once(db, spec, policy, {**RICH, "tick": 11, "cash": 1000.0}, armed=True) == []
-    assert daemon.tick_once(db, spec, policy, {**RICH, "tick": 12, "home_weather": {"clearance": "scrub"}},
-                            armed=True) == []
     assert status(db, d) == "approved"
     assert daemon.tick_once(db, spec, policy, {**RICH, "tick": 13}, armed=True) == [f"directive-{d}:run:5"]
     assert status(db, d) == "executing"
-    assert [m.split(":")[0] for m in governor_log(db)] == ["needs a person", "held", "held", "approved by a person"]
+    assert [m.split(":")[0] for m in governor_log(db)] == ["needs a person", "held", "approved by a person"]
+
+
+def test_an_earth_launch_is_never_sent_from_a_directive_even_when_a_person_approved_it(db, spec):
+    # PR #92 review: a directive would skip the launch commit criteria, so every Earth launch is a mission
+    d = propose(db, [LAUNCH])
+    policy = daemon.DirectivePolicy(spec)
+    daemon.tick_once(db, spec, policy, RICH, armed=True)
+    with db:
+        db.execute("UPDATE directives SET status = 'approved' WHERE id = ?", (d,))
+    for tick in (11, 12, 13):
+        assert daemon.tick_once(db, spec, policy, {**RICH, "tick": tick}, armed=True) == []
+    assert status(db, d) == "approved" and db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 0
+    assert "mission" in governor_log(db)[-1]
 
 
 def run_to_receipt(db, spec, stream, ok):
@@ -172,11 +183,11 @@ def test_a_dry_run_never_moves_an_approved_directive_to_executing(db, spec):
 
 
 def test_a_directive_that_never_reached_the_outbox_is_checked_again_before_it_is_sent(db, spec):
-    d = propose(db, [LAUNCH])
+    d = propose(db, [BUY])
     with db:
         db.execute("UPDATE directives SET status = 'executing' WHERE id = ?", (d,))   # left over from an unarmed run
-    storm = {**RICH, "tick": 900, "cash": 0.0, "home_weather": {"clearance": "scrub"}}
-    assert daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), storm, armed=True) == []
+    broke = {**RICH, "tick": 900, "cash": 0.0}
+    assert daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), broke, armed=True) == []
     assert status(db, d) == "approved" and db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 0
     assert daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), {**RICH, "tick": 901}, armed=True) == [f"directive-{d}:run:5"]
 

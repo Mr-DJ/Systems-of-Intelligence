@@ -280,7 +280,7 @@ class Ground:
 
 def test_a_mission_runs_from_planned_to_deployed_on_pulses_and_receipts(db, stream, mission_spec):
     ms.add(db, "m1", {**BASE, "fuel": {"lox": 10.0}, "kits": ["kit-a"], "deploy_kit": "kit-a",
-                      "deploy_label": "Site-1", "site_program": "edge-1"})
+                      "deploy_label": "Site-1", "site_program": "edge-1", "launch_gate": "waived"})
     g = Ground(db, stream, mission_spec)
     assert g.tick(10) == []  # nothing approved yet
     ms.approve(db, "m1", "fuel")
@@ -288,7 +288,7 @@ def test_a_mission_runs_from_planned_to_deployed_on_pulses_and_receipts(db, stre
     assert g.tick(11) == ["m1:fuel:11"]
     stream.receipt(12, summary="bought 10.00t lox at earth_kourou for $1330 ($133/t)")
     stream.receipt(12, summary="refueled asm-1 at earth_kourou: onboard now 10.00t total")
-    assert g.tick(12) == ["m1:launch:12"]  # fuel done -> FUELED -> AWAITING_WEATHER -> clear: launch
+    assert g.tick(12, assemblies=[asm("earth_kourou")]) == ["m1:launch:12"]  # fuel done -> FUELED -> AWAITING_WEATHER -> clear: launch
     assert g.state() == "AWAITING_WEATHER"
     assert g.tick(13) == []  # the launch batch is still waiting for its receipt
     stream.receipt(14, summary="Launched", created_id="tr-1")
@@ -362,12 +362,13 @@ def test_a_crash_between_reconcile_and_the_mission_update_does_not_buy_again(db,
 
 
 def test_a_weather_scrub_delays_the_launch_until_a_clear_pulse(db, stream, mission_spec):
-    ms.add(db, "m1", {**BASE, "approved": ["launch"]})
+    ms.add(db, "m1", {**BASE, "approved": ["launch"], "launch_gate": "waived"})
     ms.save(db, ms.replace(ms.load(db, "m1"), state="AWAITING_WEATHER"))
     g = Ground(db, stream, mission_spec)
-    assert g.tick(10, home_weather={"clearance": "scrub"}) == []
-    assert g.tick(11, home_weather={"clearance": "caution"}) == []
-    assert g.tick(12, home_weather=CLEAR) == ["m1:launch:12"]
+    pad = [asm("earth_kourou")]
+    assert g.tick(10, home_weather={"clearance": "scrub"}, assemblies=pad) == []
+    assert g.tick(11, home_weather={"clearance": "caution"}, assemblies=pad) == []
+    assert g.tick(12, home_weather=CLEAR, assemblies=pad) == ["m1:launch:12"]
 
 
 def test_a_transfer_time_is_passed_to_the_launch_when_the_mission_has_one():
