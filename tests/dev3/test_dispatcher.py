@@ -414,3 +414,37 @@ def test_a_row_with_broken_stored_json_does_not_crash_the_outbox(db, spec):
     with db:
         db.execute("UPDATE actions_sent SET http_status = 200, response_json = '{\"response\": \"cut off'")
     assert d.outbox_busy(db) is True and d.next_to_send(db) is None
+
+
+# ---- issue #100: a failed launch must not be closed from someone else's ok receipt
+
+LAUNCH_ACTION = {"kind": "launch_transit", "assembly_id": "asm-1", "destination_node": "leo_parking",
+                 "launch_azimuth_deg": 90.0}
+
+
+def _receipt(seq, ok, summary, tick=101):
+    return {"seq": seq, "tick": tick, "ok": ok, "queued": False, "summary": summary, "created_id": None,
+            "command_id": None, "execute_tick": None}
+
+
+def test_a_failed_launch_is_not_closed_as_done_by_another_senders_ok_receipt():
+    ours_fail = _receipt(10, False, "launch refused: blueprint bp-3 not certified")
+    other_ok = _receipt(11, True, "bought 5.00t lox at earth_andoya for $700", tick=103)
+    (got,) = d.match_receipts([LAUNCH_ACTION], [ours_fail, other_ok], 2**62)
+    assert got["seq"] == 10 and not got["ok"]
+
+
+def test_a_launch_never_takes_an_ok_receipt_that_is_plainly_another_kinds():
+    for summary in ("bought 5.00t lox at earth_andoya for $700", "refueled asm-9 at earth_andoya: onboard now 5t",
+                    "deployed kit kit-2 as 'X' (asm-7) at sso_polar", "bound Edge Site Autonomy 'c' (edge-1) to asm-7"):
+        assert d.match_receipts([LAUNCH_ACTION], [_receipt(11, True, summary)], 2**62) == []
+    (got,) = d.match_receipts([LAUNCH_ACTION], [_receipt(12, True, "ORBIT ACHIEVED (flt-5)")], 2**62)
+    assert got["ok"]
+
+
+def test_a_purchase_still_skips_a_failure_that_names_someone_elses_assembly():
+    buy = {"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": 5.0}
+    foreign = _receipt(10, False, "refuel refused: asm-999 not at pad")
+    mine = _receipt(11, True, "bought 5.00t lox at earth_andoya for $700")
+    (got,) = d.match_receipts([buy], [foreign, mine], 2**62)
+    assert got["seq"] == 11

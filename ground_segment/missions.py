@@ -90,6 +90,14 @@ def _assembly(snapshot: dict, assembly_id: str) -> dict | None:
     return next((a for a in snapshot.get("assemblies", []) if a.get("assembly_id") == assembly_id), None)
 
 
+def _craft(snapshot: dict, d: dict) -> dict | None:
+    """The vehicle in telemetry. On the way to and at the stopover it may already carry the onward
+    leg's assembly id (whether the server renames it before or after the burn is not known)."""
+    asm = _assembly(snapshot, _craft_id(d))
+    other = (d.get("onward") or {}).get("assembly_id")
+    return asm or (_assembly(snapshot, other) if other and not d.get("onward_sent") else None)
+
+
 def _final_node(d: dict) -> str:
     """Where the mission ends: the onward leg's destination when there is one."""
     return (d.get("onward") or {}).get("destination_node") or d["destination_node"]
@@ -237,7 +245,7 @@ def on_telemetry(m: Mission, snapshot: dict, flight_outcome: str | None = None) 
     if m.state == "FUELED":
         return replace(m, state="AWAITING_WEATHER")
     if m.state in ("LAUNCHED", "IN_TRANSIT"):
-        asm = _assembly(snapshot, _craft_id(d))
+        asm = _craft(snapshot, d)
         if asm and not asm.get("in_transit") and asm.get("node_id") == _target_node(d):
             if d.get("onward") and not d.get("onward_sent"):
                 return replace(m, state="AT_STOPOVER", data={**d, "stopover_tick": snapshot["tick"]})
@@ -249,7 +257,7 @@ def on_telemetry(m: Mission, snapshot: dict, flight_outcome: str | None = None) 
         if asm is None and snapshot["tick"] - (d.get("launched_tick") or snapshot["tick"]) > MISSING_ASSEMBLY_TICKS:
             return _hold(m, "assembly missing from telemetry after launch")
     if m.state == "AT_STOPOVER":
-        gone = _assembly(snapshot, d["assembly_id"]) is None
+        gone = _craft(snapshot, d) is None
         if gone and snapshot["tick"] - d.get("stopover_tick", snapshot["tick"]) > STOPOVER_MISSING_TICKS:
             return _hold(m, "assembly missing from telemetry at the stopover")
     if m.state == "ARRIVED" and not d.get("deploy_kit"):
