@@ -485,3 +485,37 @@ def test_a_hold_at_the_stopover_raises_an_alert(db):
     assert ms.load(db, "m1").state == "HOLD"
     alerts = [r[0] for r in db.execute("SELECT message FROM decisions WHERE kind = 'alert'")]
     assert any("stopover sso_polar" in a for a in alerts)
+
+
+# ---------------------------------------------------------------- issue #63
+
+def test_a_second_leg_under_a_new_assembly_id_arrives_at_the_final_node():
+    onward = {**ONWARD, "assembly_id": "asm-2"}
+    m = on_batch(mission("AT_STOPOVER", destination_node="sso_polar", onward=onward, deploy_kit="kit-a"),
+                 "onward", "done", ({"ok": True, "tick": 140},))
+    new = {"assembly_id": "asm-2", "node_id": "eml4_shipyard", "in_transit": False}
+    assert on_telemetry(m, snap(140 + ms.MISSING_ASSEMBLY_TICKS + 10, assemblies=[new])).state == "ARRIVED"
+
+
+def test_a_craft_that_vanishes_at_the_stopover_holds_the_mission():
+    m = on_telemetry(two_leg("IN_TRANSIT", launched_tick=100), snap(110, assemblies=[asm("sso_polar")]))
+    assert m.state == "AT_STOPOVER"
+    assert on_telemetry(m, snap(110 + ms.STOPOVER_MISSING_TICKS)).state == "AT_STOPOVER"
+    held = on_telemetry(m, snap(111 + ms.STOPOVER_MISSING_TICKS))
+    assert held.state == "HOLD" and "stopover" in held.data["hold_reason"]
+    assert on_telemetry(m, snap(500, assemblies=[asm("sso_polar")])).state == "AT_STOPOVER"  # still there: no hold
+
+
+def test_a_craft_lost_at_the_stopover_raises_an_alert_through_the_daemon(db, stream):
+    ms.save(db, two_leg("AT_STOPOVER", stopover_tick=110))
+    ground = Ground(db, stream, dispatcher.load_spec())
+    ground.tick(120)
+    assert ground.state() == "HOLD"
+    assert any("stopover sso_polar" in r[0] for r in db.execute("SELECT message FROM decisions WHERE kind = 'alert'"))
+
+
+def test_the_onward_burn_waits_for_its_departure_tick():
+    m = mission("AT_STOPOVER", destination_node="sso_polar", onward={**ONWARD, "depart_tick": 2787}, approved=["onward"])
+    assert next_step(m, snap(2786)) is None
+    assert next_step(m, snap(2787)).name == "onward"
+    assert "depart_tick" not in next_step(m, snap(2787)).actions[0]

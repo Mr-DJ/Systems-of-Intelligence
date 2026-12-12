@@ -23,9 +23,10 @@ Mission data (JSON):
   program_id  flight program bound for ascent before launch   optional
   kits        ["kit-..."]                                     carried on the launch, optional
   tof_hours, transfer_mode                                    passed to launch_transit when set
-  onward      {"destination_node", "tof_hours", "transfer_mode"?, "assembly_id"?}
+  onward      {"destination_node", "tof_hours", "transfer_mode"?, "assembly_id"?, "depart_tick"?}
               second leg: `destination_node` above is then a stopover, and this transfer is sent from it.
-              The launch then also waits for the "onward" approval, unless stopover_wait_ok is true
+              `assembly_id`: the craft's id after staging, followed from the burn on. `depart_tick`:
+              the burn is not sent before this tick. The launch then also waits for the "onward" approval, unless stopover_wait_ok is true
   deploy_kit, deploy_label, site_program                      unpack a kit at the final node, then bind autonomy
   cash_floor  minimum cash to keep                            default CASH_FLOOR
 
@@ -49,6 +50,7 @@ from .dispatcher import MAX_SPOT_TRADE_T, Resolved
 ROOT = Path(__file__).resolve().parent.parent
 CASH_FLOOR = 500_000.0
 MISSING_ASSEMBLY_TICKS = 40
+STOPOVER_MISSING_TICKS = 5  # a craft gone from telemetry at the stopover was most likely destroyed there
 PAID_STEPS = ("fuel", "launch", "onward")
 ACTIVE = ("PLANNED", "FUELED", "AWAITING_WEATHER", "LAUNCHED", "IN_TRANSIT", "AT_STOPOVER", "ARRIVED")
 GOOD_FLIGHT = ("success", "orbit_achieved")
@@ -88,6 +90,11 @@ def _final_node(d: dict) -> str:
 def _target_node(d: dict) -> str:
     """The node the craft is flying to now: the stopover until the onward burn has been sent."""
     return _final_node(d) if d.get("onward_sent") else d["destination_node"]
+
+
+def _craft_id(d: dict) -> str:
+    """The assembly the mission follows: the onward leg's own id once that burn is sent, if it names one."""
+    return ((d.get("onward") or {}).get("assembly_id") if d.get("onward_sent") else None) or d["assembly_id"]
 
 
 def _fuel_actions(d: dict) -> list[dict]:
@@ -130,7 +137,9 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
                 launch["transfer_mode"] = d["transfer_mode"]
             return Step("launch", [launch])
     elif m.state == "AT_STOPOVER":
-        if "onward" in approved:
+        # depart_tick: the transfer window Dev 4's solver found; the server solves its own Lambert at the
+        # tick the burn executes, so it is not sent early.
+        if "onward" in approved and snapshot.get("tick", 0) >= d["onward"].get("depart_tick", 0):
             leg = d["onward"]  # an orbital transfer: the server wants tof_hours and no azimuth
             burn = {"kind": "launch_transit", "assembly_id": leg.get("assembly_id") or d["assembly_id"],
                     "destination_node": leg["destination_node"], "tof_hours": float(leg["tof_hours"])}
@@ -181,15 +190,21 @@ def on_telemetry(m: Mission, snapshot: dict, flight_outcome: str | None = None) 
     if m.state == "FUELED":
         return replace(m, state="AWAITING_WEATHER")
     if m.state in ("LAUNCHED", "IN_TRANSIT"):
-        asm = _assembly(snapshot, d["assembly_id"])
+        asm = _assembly(snapshot, _craft_id(d))
         if asm and not asm.get("in_transit") and asm.get("node_id") == _target_node(d):
-            return replace(m, state="AT_STOPOVER" if d.get("onward") and not d.get("onward_sent") else "ARRIVED")
+            if d.get("onward") and not d.get("onward_sent"):
+                return replace(m, state="AT_STOPOVER", data={**d, "stopover_tick": snapshot["tick"]})
+            return replace(m, state="ARRIVED")
         if flight_outcome is not None and flight_outcome not in GOOD_FLIGHT:
             return replace(m, state="FAILED", data={**d, "failure": f"flight outcome {flight_outcome}"})
         if asm and asm.get("in_transit"):
             return replace(m, state="IN_TRANSIT")
         if asm is None and snapshot["tick"] - (d.get("launched_tick") or snapshot["tick"]) > MISSING_ASSEMBLY_TICKS:
             return _hold(m, "assembly missing from telemetry after launch")
+    if m.state == "AT_STOPOVER":
+        gone = _assembly(snapshot, d["assembly_id"]) is None
+        if gone and snapshot["tick"] - d.get("stopover_tick", snapshot["tick"]) > STOPOVER_MISSING_TICKS:
+            return _hold(m, "assembly missing from telemetry at the stopover")
     if m.state == "ARRIVED" and not d.get("deploy_kit"):
         return replace(m, state="DEPLOYED")
     return m
@@ -276,6 +291,7 @@ class MissionPolicy:
             moved = on_telemetry(m, snapshot, self._flight_outcome(conn, m))
             if moved != m:
                 save(conn, moved, snapshot["tick"])
+                self._warn_if_stuck_at_stopover(conn, m, moved, snapshot["tick"])
             busy = conn.execute("SELECT 1 FROM actions_sent WHERE mission = ? AND outcome IS NULL",
                                 (m.mission_id,)).fetchone()
             step = None if busy else next_step(moved, snapshot)
