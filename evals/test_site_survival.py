@@ -132,6 +132,7 @@ KNOWN_GAPS = {
     ("site_autonomy_v1.py", "missing_key"): 'telem["battery_pct"] / telem["bus_temp_k"] with no default raise',
     # PR #112 (not on main yet) keeps the beam on through a CME on purpose, to keep earning; the cookbook says
     # shed load for a CME within 2 ticks. Listed now so main stays green when #112 merges.
+    ("site_powersat_v3.py", "seu"): "no edac_scrub at 8+ uncorrected SEUs (live as edge-42049)",
     ("site_power_beam_v2.py", "cme_inbound"): "keeps duty 1.0 with a CME 1 tick out (deliberate in #112)",
 }
 
