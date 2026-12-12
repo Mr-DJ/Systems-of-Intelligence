@@ -35,6 +35,9 @@ Risk gate, checked before a mission is STARTED (never mid-mission); it fails clo
   GEO_CAMPAIGN_MIN_PAYBACK_RATIO   1.5        expected revenue to SCORE_TICK / mission budget must reach this (0 = off)
   GEO_CAMPAIGN_SAT_MWH_PER_TICK    3.4        energy one satellite sells per tick at the destination (measured at GEO)
   GEO_CAMPAIGN_SCORE_TICK          7926       tick at which the match is scored
+  GEO_CAMPAIGN_REPAY_WHEN_DONE     1          once no further mission can pay back (payback gate, or past
+                                              LAST_START_TICK), repay credit from cash above the reserve
+  GEO_CAMPAIGN_REPAY_MIN_USD       100000     smallest repayment posted (or the whole remaining debt)
   GEO_CAMPAIGN_CANDIDATES_JSON     the 14 [mode, tof_hours] pairs that worked on 2026-12-12
   GEO_CAMPAIGN_STATE_PATH          /data/geo_campaign_state.json
 
@@ -126,6 +129,8 @@ class Config:
     min_payback_ratio: float = 0.0
     sat_mwh_per_tick: float = 3.4
     score_tick: int = 7926
+    repay_when_done: bool = False     # from_env turns it on
+    repay_min_usd: float = 100_000.0
     candidates: tuple = DEFAULT_CANDIDATES
     state_path: str = "/data/geo_campaign_state.json"
     loop_s: float = 1.0
@@ -172,6 +177,8 @@ class Config:
             min_payback_ratio=get("MIN_PAYBACK_RATIO", 1.5, float),
             sat_mwh_per_tick=get("SAT_MWH_PER_TICK", cls.sat_mwh_per_tick, float),
             score_tick=get("SCORE_TICK", cls.score_tick, int),
+            repay_when_done=get("REPAY_WHEN_DONE", "1") == "1",
+            repay_min_usd=get("REPAY_MIN_USD", cls.repay_min_usd, float),
             candidates=cands,
             state_path=get("STATE_PATH", cls.state_path),
         )
@@ -377,7 +384,7 @@ def next_actions(state: dict, snap: dict, cfg: Config) -> tuple[dict, Decision]:
             started = sum(1 for x in s["missions"] if x.get("started"))
             if started >= cfg.max_missions:
                 return s, _idle("max missions started")
-            if tick > cfg.last_start_tick:
+            if tick > cfg.last_start_tick and not cfg.repay_when_done:
                 return s, _idle("past last start tick")
             no = cfg.first_mission_no + len(s["missions"])
             s["missions"].append(_new_mission(no, cfg))
@@ -392,14 +399,40 @@ def next_actions(state: dict, snap: dict, cfg: Config) -> tuple[dict, Decision]:
     return s, _idle("nothing to do")
 
 
+MAX_REPAY_ATTEMPTS = 80
+
+
+def _repay(m, snap, cfg):
+    """A repay_credit post, or None. Only for a mission that has not started; the debt comes from the public
+    leaderboard row (whoami does not carry it), so an unknown debt repays nothing."""
+    if not cfg.repay_when_done or m.get("started") or m["attempts"].get("repay", 0) >= MAX_REPAY_ATTEMPTS:
+        return None
+    debt = (snap.get("market") or {}).get("debt_usd")
+    if not isinstance(debt, (int, float)) or debt < 1.0:
+        return None
+    avail = float(snap.get("cash_usd") or 0.0) - cfg.cash_reserve_usd
+    if avail < min(cfg.repay_min_usd, debt):
+        return None
+    return _post(m, "repay", [{"kind": "repay_credit", "amount": round(min(avail, float(debt)), 2)}])
+
+
+def _apply_repay(s, m, p, results, tick, cfg):
+    _emit(s, "repay", mission=m["no"], tick=tick, ok=bool(results[0].get("ok")), amount=p["actions"][0]["amount"],
+          summary=str(results[0].get("summary"))[:200])
+    _bump(m, "repay")
+
+
 def _plan_planned(s, m, snap, cfg, tick):
     if s.get("halted"):
         return _idle(f"halted: {s['halted']}")
     if tick > cfg.last_start_tick:
-        return _idle("past last start tick; mission not started")
+        return _repay(m, snap, cfg) or _idle("past last start tick; mission not started")
     started = sum(1 for x in s["missions"] if x.get("started"))
     if not m["started"] and started >= cfg.max_missions:
         return _idle("max missions started")
+    if not m["started"] and (risk_gate(snap, cfg, tick) or "").startswith("expected revenue"):
+        # No mission can pay back any more: do not save up for one, repay the credit line instead.
+        return _repay(m, snap, cfg) or _idle("no further mission pays back; waiting to repay")
     cash = float(snap.get("cash_usd") or 0.0)
     avail = cash - cfg.cash_reserve_usd
     if not m["started"] and avail < cfg.mission_budget_usd:
@@ -417,6 +450,8 @@ def _plan_planned(s, m, snap, cfg, tick):
             _emit(s, "risk_gate", mission=m["no"], tick=tick, blocked=why is not None, reason=why,
                   market=snap.get("market"))
         if why is not None:
+            if why.startswith("expected revenue"):  # permanent: no later mission can pay back either
+                return _repay(m, snap, cfg) or _idle(f"risk gate: {why}")
             return _idle(f"risk gate: {why}")
     # Before building: look for this mission's labels (a crash between POST and save leaves them behind).
     since = m["build_tick"] + 1 if m.get("build_unknown") else tick - TELEMETRY_FRESH_TICKS
@@ -797,7 +832,7 @@ def _apply_finalize(s, m, p, results, tick, cfg):
 
 _APPLY = {"credit": _apply_credit, "build": _apply_build, "fuel": _apply_fuel, "bind": _apply_bind,
           "topup": _apply_topup, "launch": _apply_launch, "probe": _apply_probe, "deploy": _apply_deploy,
-          "finalize": _apply_finalize}
+          "finalize": _apply_finalize, "repay": lambda *a: _apply_repay(*a)}
 
 
 def recover(state: dict, telemetry: dict, tick: int, cfg: Config) -> dict:
@@ -830,8 +865,8 @@ def recover(state: dict, telemetry: dict, tick: int, cfg: Config) -> dict:
         m["warnings"].append(f"{step} outcome unknown; relying on launch shortfall messages")
         if m["phase"] == "BUILT":
             _phase(s, m, "FUELED", tick, recovered=True, unverified=True)
-    elif step in ("bind", "finalize"):
-        _bump(m, step)  # free: retried under the next key
+    elif step in ("bind", "finalize", "repay"):
+        _bump(m, step)  # free (repay: the next one is sized from the live debt): retried under the next key
     elif step == "launch":
         if rocket is None:
             _fail(s, m, tick, "rocket not in telemetry after launch")
@@ -932,8 +967,17 @@ class Runner:
             self.log({"service": "geo_campaign", "event": "market_failed", "error": repr(exc)[:200], "tick": tick})
             return
         self.prices = [(t, p) for t, p in self.prices if tick - t <= 400] + [(tick, float(price))]
+        debt = None
+        if self.cfg.repay_when_done:
+            try:
+                st3, lb = await self.client._send("GET", "/v1/leaderboard")
+                me = self.state.get("company_id") or (await self.client.whoami())[1].get("company_id")
+                debt = next(float(r["score"].get("credit_debt") or 0.0) for r in lb["leaderboard"]
+                            if r["score"].get("company_id") == me)
+            except Exception as exc:
+                self.log({"service": "geo_campaign", "event": "debt_read_failed", "error": repr(exc)[:200]})
         self.market = {"tick": tick, "price_usd": float(price), "risk_pct": float(risk),
-                       "peak_price_usd": max(p for _, p in self.prices)}
+                       "peak_price_usd": max(p for _, p in self.prices), "debt_usd": debt}
 
     async def _post_pending(self, tick: int) -> None:
         p = self.state["pending"]
