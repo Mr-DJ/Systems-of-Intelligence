@@ -378,3 +378,115 @@ def high_gain_bandwidth_kbps(r_au: float, dish_mbps: float = 150.0, relay_booste
 
 def light_lag_ticks(light_time_s: float) -> int:
     return math.ceil(2.0 * light_time_s / 31_104.0)
+
+
+# --------------------------------------------------------------------------- lifter reach
+# Starter Lifter Mk-I as our telemetry reports it (bp_starter_lifter_mk1): S1 reusable methalox, S2 hydrolox.
+STARTER_LIFTER_MK1 = {
+    "stages": [
+        {"name": "Booster-S1", "propellant": "methalox", "prop_t": 410.0, "dry_t": 31.627, "eps": 16.0},
+        {"name": "Upper-S2", "propellant": "hydrolox", "prop_t": 110.0, "dry_t": 9.989, "eps": 78.0},
+    ],
+    "fairing_t": 1.615,
+    "cargo_capacity_t": 13.5,
+}
+PARKING_ALT_KM = 400.0
+# ASSUMPTION: S1 burns mostly in atmosphere, so its average Isp is below vacuum (sea-level backpressure loss for
+# eps 16 is 16%). 0.95 is a placeholder; calibrate from flight_playback like `losses_ms`.
+S1_ISP_AVG_FACTOR = 0.95
+
+
+def lifter_dv_ms(payload_t: float, lifter: dict = STARTER_LIFTER_MK1, s1_reserve_t: float = 0.0) -> float:
+    """Ideal dv of the whole stack carrying `payload_t`. The fairing rides through S1 and is dropped at S2
+    ignition (ASSUMPTION). `s1_reserve_t` keeps S1 propellant back, e.g. for booster recovery."""
+    s1, s2 = lifter["stages"]
+    upper = s2["dry_t"] + s2["prop_t"] + payload_t
+    m0 = s1["dry_t"] + s1["prop_t"] + lifter["fairing_t"] + upper
+    mf = m0 - (s1["prop_t"] - s1_reserve_t)
+    dv1 = rocket_dv_ms(isp_vac_s(s1["propellant"], s1["eps"]) * S1_ISP_AVG_FACTOR, m0, mf)
+    dv2 = rocket_dv_ms(isp_vac_s(s2["propellant"], s2["eps"]), upper, s2["dry_t"] + payload_t)
+    return dv1 + dv2
+
+
+def max_payload_t(dv_need_ms: float, lifter: dict = STARTER_LIFTER_MK1, s1_reserve_t: float = 0.0) -> float:
+    """Largest payload the lifter carries through `dv_need_ms` (0.0 if even an empty lifter falls short)."""
+    if lifter_dv_ms(0.0, lifter, s1_reserve_t) < dv_need_ms:
+        return 0.0
+    lo, hi = 0.0, 500.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if lifter_dv_ms(mid, lifter, s1_reserve_t) >= dv_need_ms else (lo, mid)
+    return lo
+
+
+def dv_to_shell_ms(lat_deg: float, min_az_deg: float, max_az_deg: float, shell: str,
+                   losses_ms: float = 1650.0) -> dict:
+    """Cheapest dv from a spaceport into an Earth shell.
+    * LEO/SSO shells (at or below the 400 km parking orbit, or within 1,000 km of it): direct ascent at the best
+      in-corridor azimuth, plane change at the shell's orbital speed.
+    * Higher shells (MEO/GEO): the direct formula does not apply (it ignores the climb), so ascend to a 400 km
+      parking orbit at the inclination closest to the target, then Hohmann with the plane change at the high burn."""
+    a_t = SHELL_A_KM[shell]
+    if a_t <= 6371.0 + PARKING_ALT_KM + 1000.0:
+        v_t = v_circ_ms(MU_KM3["earth"], a_t)
+        az, _, _ = evaluate_earth_azimuth(lat_deg, min_az_deg, max_az_deg, SHELL_INC[shell], v_t)
+        return {"shell": shell, "route": "direct", "azimuth_deg": az,
+                "dv_ms": earth_ascent_dv_estimate_ms(a_t - 6371.0, lat_deg, az, SHELL_INC[shell], losses_ms)}
+    best = None
+    lo, hi = min_az_deg, max_az_deg
+    for i in range(int((hi - lo) * 2) + 1):  # 0.5 deg scan: trade ascent assist against the later plane change
+        az = lo + i * 0.5
+        sin_az = math.sin(math.radians(az))
+        inc_p = math.degrees(math.acos(max(-1.0, min(1.0, math.cos(math.radians(lat_deg)) * sin_az))))
+        up = earth_ascent_dv_estimate_ms(PARKING_ALT_KM, lat_deg, az, None, losses_ms)
+        xfer = hohmann_dv_ms(MU_KM3["earth"], 6371.0 + PARKING_ALT_KM, a_t, SHELL_INC[shell] - inc_p)
+        total = up + xfer["dv_total_ms"]
+        if best is None or total < best["dv_ms"]:
+            best = {"shell": shell, "route": f"park {PARKING_ALT_KM:.0f} km @ {inc_p:.1f} deg + Hohmann",
+                    "azimuth_deg": round(az, 2), "dv_ms": total, "transfer_dv_ms": xfer["dv_total_ms"],
+                    "tof_hours": xfer["tof_hours"]}
+    assert best is not None
+    return best
+
+
+def reach_table(lat_deg: float, min_az_deg: float, max_az_deg: float, payload_t: float | None = None,
+                lifter: dict = STARTER_LIFTER_MK1, losses_ms: float = 1650.0) -> list[dict]:
+    """Per Earth shell: dv needed, the lifter's max payload (capped at cargo capacity) and, if `payload_t` is
+    given, whether that payload fits. ESTIMATE: ascent losses and S1 Isp are uncalibrated."""
+    rows = []
+    for shell in SHELL_A_KM:
+        r = dv_to_shell_ms(lat_deg, min_az_deg, max_az_deg, shell, losses_ms)
+        cap = min(max_payload_t(r["dv_ms"], lifter), lifter["cargo_capacity_t"])
+        r["max_payload_t"] = cap
+        if payload_t is not None:
+            r["fits"] = cap >= payload_t
+        rows.append(r)
+    return sorted(rows, key=lambda r: r["dv_ms"])
+
+
+def _main(argv: list[str] | None = None) -> None:
+    """python -m ground_segment.astro reach [SPACEPORT] [--payload T]  (public catalog, $0, no token)."""
+    import argparse
+    import json
+    import os
+    import urllib.request
+    ap = argparse.ArgumentParser(prog="python -m ground_segment.astro")
+    ap.add_argument("cmd", choices=["reach"])
+    ap.add_argument("spaceport", nargs="?", default="earth_andoya")
+    ap.add_argument("--payload", type=float, default=None, help="payload mass in t, e.g. 11.95 for a Compute Station Mk-I")
+    ap.add_argument("--losses", type=float, default=1650.0, help="ascent gravity/drag allowance, m/s")
+    a = ap.parse_args(argv)
+    base = os.environ.get("SPACERACE_API_URL", "https://space-race.durableintel.com").rstrip("/")
+    with urllib.request.urlopen(f"{base}/v1/catalog", timeout=30) as r:
+        cat = json.load(r)
+    sp = {s["id"]: s for s in cat["earth_spaceports"]}[a.spaceport]
+    print(f"{sp['id']} lat {sp['lat_deg']:.2f}, corridor [{sp['min_azimuth_deg']}, {sp['max_azimuth_deg']}] deg; "
+          f"Starter Lifter Mk-I, losses {a.losses:.0f} m/s (ESTIMATE)")
+    for r in reach_table(sp["lat_deg"], sp["min_azimuth_deg"], sp["max_azimuth_deg"], a.payload, losses_ms=a.losses):
+        fit = "" if a.payload is None else ("  fits" if r["fits"] else "  TOO HEAVY")
+        print(f"  {r['shell']:15s} dv {r['dv_ms']:7.0f} m/s  max payload {r['max_payload_t']:5.2f} t  "
+              f"az {r['azimuth_deg']:7.2f}  {r['route']}{fit}")
+
+
+if __name__ == "__main__":
+    _main()
