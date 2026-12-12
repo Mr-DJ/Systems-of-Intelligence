@@ -148,10 +148,11 @@ def test_an_immediate_burn_is_not_cancelled(db, stream, request):
 
 
 def test_a_one_leg_mission_with_a_late_queued_batch_is_not_cancelled(db, stream, request):
-    ms.save(db, Mission("m1", "AWAITING_WEATHER", {**BASE, "approved": ["launch"]}))
+    ms.save(db, Mission("m1", "AWAITING_WEATHER", {**BASE, "approved": ["launch"], "launch_gate": "waived"}))
     g = request.node.ground = Ground(db, stream, SPEC)
-    g.tick(100)
+    on_pad = [{"assembly_id": BASE["assembly_id"], "node_id": "earth_andoya", "in_transit": False}]
+    g.tick(100, assemblies=on_pad)  # the launch gate wants the vehicle on the pad
     stream.receipt(101, summary="QUEUED FOR PASS (qcmd-9)", command_id="qcmd-9", execute_tick=110)
     for t in (101, 102, 103):
-        g.tick(t)
+        g.tick(t, assemblies=on_pad)
     assert steps(db) == ["launch"] and g.state() == "AWAITING_WEATHER"
