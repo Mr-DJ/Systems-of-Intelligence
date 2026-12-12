@@ -274,13 +274,18 @@ async def send_once(conn: sqlite3.Connection, client: Client) -> str | None:
     except httpx.TransportError as exc:
         log("send_retry_later", key=job["key"], error=type(exc).__name__)
         return None
-    if status in RETRY_STATUSES:  # still unsent; the same key goes out again on the next pass
+    # Still unsent; the same key goes out again on the next pass. Any 5xx may already have been
+    # queued by the server, so it is never written off as failed (a new key could run it twice).
+    if status in RETRY_STATUSES or status >= 500:
         log("send_retry_later", key=job["key"], http=status)
         return None
     dispatcher.mark_sent(conn, job["key"], status, body)
     log("batch_sent", key=job["key"], http=status, response=body)
+    now = dispatcher.stream_tick(conn) or 0
     if status != 200:
-        alert(conn, 0, job["key"], f"server refused batch: HTTP {status} {json.dumps(body, default=str)[:300]}")
+        alert(conn, now, job["key"], f"server refused batch: HTTP {status} {json.dumps(body, default=str)[:300]}")
+    elif isinstance(body, dict) and not body.get("deduplicated") and body.get("queued") != len(job["actions"]):
+        alert(conn, now, job["key"], f"server queued {body.get('queued')} of {len(job['actions'])} actions")
     return job["key"]
 
 
@@ -306,15 +311,20 @@ async def run(policy=None, *, armed: bool | None = None) -> None:
         armed = os.environ.get("CONTROL_ARMED", "0") == "1"
     conn = open_db(os.environ.get("DB_PATH", str(ROOT / "ground_segment.db")))
     spec = dispatcher.load_spec()
-    client = Client.from_env()
+    client = Client.from_env() if armed else None  # dry-run needs no token and never touches the network
     log("started", armed=armed, action_kinds=len(spec["actions"]))
+    loops = [_tick_loop(conn, spec, policy or Policies(MissionPolicy(), DirectivePolicy(spec)), armed)]
+    if client:
+        loops.append(_send_loop(conn, client))
+    tasks = [asyncio.ensure_future(loop) for loop in loops]
     try:
-        loops = [_tick_loop(conn, spec, policy or Policies(MissionPolicy(), DirectivePolicy(spec)), armed)]
-        if armed:
-            loops.append(_send_loop(conn, client))
-        await asyncio.gather(*loops)
-    finally:
-        await client.aclose()
+        await asyncio.gather(*tasks)
+    finally:  # one loop failing stops the other too; the supervisor restarts run() as a whole
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if client:
+            await client.aclose()
         conn.close()
 
 

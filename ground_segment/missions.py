@@ -189,6 +189,9 @@ def add(conn: sqlite3.Connection, mission_id: str, data: dict) -> Mission:
     missing = [k for k in ("assembly_id", "destination_node", "launch_azimuth_deg") if k not in data]
     if missing:
         raise ValueError(f"mission data is missing {missing}")
+    if data.get("site_program") and not (data.get("deploy_kit") and data.get("deploy_label")):
+        raise ValueError("site_program needs deploy_kit and deploy_label: autonomy is bound to the assembly "
+                         "found in telemetry by that label")
     existing = load(conn, mission_id)
     if existing:
         return existing

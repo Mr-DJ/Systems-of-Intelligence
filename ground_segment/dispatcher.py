@@ -32,6 +32,8 @@ MAX_ACTIONS = 64
 MAX_SPOT_TRADE_T = 500.0
 MAX_SOURCE_BYTES = 24_576
 RECEIPT_TIMEOUT_TICKS = 8
+STALE_TICKS = 8        # an unsent batch older than this is dropped, never sent
+QUARANTINE_TICKS = 16  # after a timeout, send nothing for one stream-retention window
 _KEY_PART = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _ENUM_TYPES = {"Commodity": "commodities", "FlightPhase": "flight_phases", "ModuleKind": "modules",
                "PropellantType": "propellants"}
@@ -72,7 +74,7 @@ def load_spec(path: Path | str = SCHEMA_PATH) -> dict:
 
 
 def _type_error(value, type_str: str, enums: dict) -> str | None:
-    base = type_str.split(" (", 1)[0].strip().rstrip("?")
+    base = type_str.split(" (", 1)[0].replace("| null", "").strip().rstrip("?")
     if base.startswith("Option<"):
         base = base[len("Option<"):-1]
     is_num = isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -94,6 +96,11 @@ def _type_error(value, type_str: str, enums: dict) -> str | None:
     return None  # nested specs (StageSpec, P2pTerms, ...): the server checks those
 
 
+def _optional(type_str: str) -> bool:
+    head = type_str.split(" (", 1)[0].strip()
+    return head.endswith("?") or head.startswith("Option<") or "| null" in head
+
+
 def validate_action(action: dict, spec: dict) -> list[str]:
     """Why the server would reject this action; an empty list means it matches the schema."""
     kind = action.get("kind")
@@ -106,6 +113,8 @@ def validate_action(action: dict, spec: dict) -> list[str]:
             continue
         if name not in shape["fields"]:
             errors.append(f"{kind}: unknown field {name!r}")
+            continue
+        if value is None and _optional(shape["fields"][name]) and name not in shape["required"]:
             continue
         problem = _type_error(value, shape["fields"][name], spec["enums"])
         if problem:
@@ -141,7 +150,12 @@ def build_batch(mission: str, step: str, tick: int, actions: list[dict], spec: d
 # ---------------------------------------------------------------- outbox (actions_sent)
 
 def enqueue(conn: sqlite3.Connection, batch: Batch) -> bool:
-    """Record the intent to send. False if this key is already recorded (nothing changes)."""
+    """Record the intent to send. False (nothing changes) if this key is already recorded, or if the
+    same mission step already has a batch that is not resolved: the key contains the tick, so without
+    this a policy that decides the same step on two ticks would send it twice."""
+    if conn.execute("SELECT 1 FROM actions_sent WHERE mission = ? AND step = ? AND outcome IS NULL",
+                    (batch.mission, batch.step)).fetchone():
+        return False
     with conn:
         cur = conn.execute(
             "INSERT OR IGNORE INTO actions_sent (idempotency_key, mission, step, tick, n_actions, actions_json) "
@@ -158,15 +172,26 @@ def _stream_cursor(conn: sqlite3.Connection) -> tuple[int, int]:
     return (int(row[0]), int(row[1])) if row else (0, 0)
 
 
-def _stream_tick(conn: sqlite3.Connection) -> int | None:
+def stream_tick(conn: sqlite3.Connection) -> int | None:
     row = conn.execute("SELECT MAX(tick) FROM stream_packets").fetchone()
     return row[0] if row else None
 
 
 def next_to_send(conn: sqlite3.Connection) -> dict | None:
-    """The oldest unsent batch, or None while an earlier batch still waits for its receipts."""
+    """The oldest unsent batch, or None while an earlier batch still waits for its receipts.
+
+    Also None for QUARANTINE_TICKS after a timeout: the timed-out batch may still have run, and its
+    late receipts must not fall into the next batch's window.
+    """
     if conn.execute("SELECT 1 FROM actions_sent WHERE http_status = 200 AND outcome IS NULL").fetchone():
         return None
+    timed_out = conn.execute("SELECT response_json FROM actions_sent WHERE outcome = 'timeout' "
+                             "ORDER BY rowid DESC LIMIT 1").fetchone()
+    now = stream_tick(conn)
+    if timed_out and now is not None:
+        since = _stored(timed_out[0]).get("timeout_tick")
+        if since is not None and now - since < QUARANTINE_TICKS:
+            return None
     row = conn.execute(
         "SELECT rowid, idempotency_key, actions_json, after_seq FROM actions_sent "
         "WHERE http_status IS NULL AND outcome IS NULL ORDER BY rowid LIMIT 1"
@@ -186,23 +211,37 @@ def mark_sent(conn: sqlite3.Connection, key: str, http_status: int, response) ->
     not from the decision, because a batch can wait behind another one or behind retries.
     """
     outcome = None if http_status == 200 else "failed"
-    stored = json.dumps({"sent_tick": _stream_tick(conn), "response": response}, default=str)[:4000]
+    stored = json.dumps({"sent_tick": stream_tick(conn), "response": response}, default=str)[:4000]
     with conn:
         conn.execute("UPDATE actions_sent SET http_status = ?, response_json = ?, outcome = ? WHERE idempotency_key = ?",
                      (http_status, stored, outcome, key))
 
 
-def _sent_tick(response_json: str | None, fallback: int) -> int:
+def _stored(response_json: str | None) -> dict:
     try:
-        tick = json.loads(response_json or "{}").get("sent_tick")
-    except (ValueError, AttributeError):
-        tick = None
+        stored = json.loads(response_json or "{}")
+    except ValueError:
+        return {}
+    return stored if isinstance(stored, dict) else {}
+
+
+def _sent_tick(response_json: str | None, fallback: int) -> int:
+    tick = _stored(response_json).get("sent_tick")
     return fallback if tick is None else int(tick)
 
 
 def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = RECEIPT_TIMEOUT_TICKS) -> list[Resolved]:
-    """Close queued batches from their receipts. Returns the batches resolved by this call."""
+    """Close batches from their receipts. Returns the batches resolved by this call.
+
+    Outcomes: done | failed | timeout (sent, result unknown: never retry) | stale (too old, never sent).
+    """
     resolved = []
+    for key, mission, step in conn.execute(
+            "SELECT idempotency_key, mission, step FROM actions_sent WHERE http_status IS NULL AND outcome IS NULL "
+            "AND after_seq IS NULL AND ? - tick >= ? ORDER BY rowid", (current_tick, STALE_TICKS)).fetchall():
+        with conn:
+            conn.execute("UPDATE actions_sent SET outcome = 'stale' WHERE idempotency_key = ?", (key,))
+        resolved.append(Resolved(key, mission, step, "stale", ()))
     epoch = _stream_cursor(conn)[0]
     rows = conn.execute(
         "SELECT idempotency_key, mission, step, tick, after_seq, n_actions, response_json FROM actions_sent "
@@ -229,7 +268,9 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
             outcome = "timeout"
         else:
             continue
+        stored = {**_stored(response_json), "timeout_tick": current_tick} if outcome == "timeout" else None
         with conn:
-            conn.execute("UPDATE actions_sent SET outcome = ? WHERE idempotency_key = ?", (outcome, key))
+            conn.execute("UPDATE actions_sent SET outcome = ?, response_json = COALESCE(?, response_json) "
+                         "WHERE idempotency_key = ?", (outcome, json.dumps(stored) if stored else None, key))
         resolved.append(Resolved(key, mission, step, outcome, tuple(receipts)))
     return resolved

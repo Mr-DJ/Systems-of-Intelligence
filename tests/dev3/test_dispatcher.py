@@ -181,3 +181,63 @@ def test_receipts_from_an_older_stream_epoch_are_not_matched(db, spec, stream):
     stream.receipt(11, summary="new epoch receipt")
     (res,) = d.reconcile(db, 11)
     assert res.receipts[0]["summary"] == "new epoch receipt"
+
+
+def test_an_unsent_batch_that_got_too_old_is_dropped_and_never_sent(db, spec):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    assert d.reconcile(db, 10 + d.STALE_TICKS - 1) == []
+    (res,) = d.reconcile(db, 10 + d.STALE_TICKS)
+    assert res.outcome == "stale" and d.next_to_send(db) is None
+
+
+def test_a_batch_that_was_already_attempted_is_not_dropped_as_stale(db, spec):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)                       # it may have reached the server: keep resending the same key
+    assert d.reconcile(db, 500) == []
+    assert d.next_to_send(db)["key"] == "m:fuel:10"
+
+
+def test_after_a_timeout_nothing_is_sent_until_late_receipts_can_no_longer_arrive(db, spec, stream):
+    stream.pulse(10)
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {})
+    timeout_tick = 10 + d.RECEIPT_TIMEOUT_TICKS
+    stream.pulse(timeout_tick)
+    assert [r.outcome for r in d.reconcile(db, timeout_tick)] == ["timeout"]
+    d.enqueue(db, d.build_batch("n", "sell", timeout_tick, [BUY], spec))
+    assert d.next_to_send(db) is None
+    stream.receipt(timeout_tick + 1, summary="late receipt of the timed-out buy")
+    stream.pulse(timeout_tick + d.QUARANTINE_TICKS)
+    d.enqueue(db, d.build_batch("n", "sell2", timeout_tick + d.QUARANTINE_TICKS, [BUY], spec))
+    job = d.next_to_send(db)
+    assert job is not None
+    d.mark_sent(db, job["key"], 200, {})
+    assert d.reconcile(db, timeout_tick + d.QUARANTINE_TICKS) == []   # the late receipt is not credited to it
+    assert db.execute("SELECT outcome FROM actions_sent WHERE idempotency_key = ?", (job["key"],)).fetchone()[0] is None
+
+
+def test_the_same_mission_step_is_not_recorded_twice_while_unresolved(db, spec):
+    assert d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec)) is True
+    assert d.enqueue(db, d.build_batch("m", "fuel", 11, [BUY], spec)) is False
+    assert db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 1
+
+
+def test_null_is_accepted_for_optional_fields_and_company_ids_are_strings():
+    spec = {"actions": {"send_comms": {"required": ["topic", "body"], "fields": {
+        "topic": "string", "body": "string", "recipient_id": "CompanyId | null (null broadcasts publicly)"}}}, "enums": {}}
+    base = {"kind": "send_comms", "topic": "t", "body": "b"}
+    assert d.validate_action({**base, "recipient_id": "co-123"}, spec) == []
+    assert d.validate_action({**base, "recipient_id": None}, spec) == []
+    assert d.validate_action({**base, "recipient_id": 5}, spec)
+    assert d.validate_action({**base, "topic": None}, spec)
+
+
+def test_every_action_kind_in_the_live_schema_has_a_parseable_shape():
+    if not d.SCHEMA_PATH.exists():
+        pytest.skip("spacerace-docs/schema.json not downloaded")
+    spec = d.load_spec()
+    assert d.validate_action({"kind": "send_comms", "topic": "t", "body": "b", "recipient_id": "co-1"}, spec) == []
+    for kind, shape in spec["actions"].items():
+        for name, type_str in shape["fields"].items():
+            assert d._type_error(None, type_str, spec["enums"]) != "crash", (kind, name)
