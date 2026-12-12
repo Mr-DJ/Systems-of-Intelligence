@@ -40,8 +40,11 @@ def step(telem, mem):
     m = telem["mass_t"] * 1000.0
     fuel = telem["stage_fuel_t"]
     q = telem["dyn_pressure_pa"]
-    # one engine at this back-pressure, N; floored so a zero reading (fuel out) cannot divide by zero
-    f1 = max(1.0, telem["max_thrust_kn"] * 1000.0 / max(1, telem["engine_count"]))
+    # One engine's thrust, N. max_thrust_kn / engine_count is exact if the server reports every engine at the
+    # current back-pressure. The spec does not say it does: if it reports 0 while coasting, or only the engines
+    # that are burning, fall back to 80% of the rated single-engine thrust (sea-level back-pressure costs 16%).
+    f1 = max(1.0, telem["max_thrust_kn"] * 1000.0 / max(1, telem["engine_count"]),
+             800.0 * telem.get("single_engine_thrust_kn", 0.0))
     retro = degrees(atan2(-vr, -vh)) if v > 1.0 else 90.0
     n_burn = int(clamp(ceil(A_BURN * m / f1), 3, 5))   # engine count grows with mass; 9 would exceed 14.5 g
     n_lim = int(clamp(ceil(A_LIM * m / f1), 2, 5))
