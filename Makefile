@@ -1,11 +1,18 @@
 PY := .venv/bin/python
 UV := uv
 
-.PHONY: setup evals lint sim mock ingest daemon docs register connect clean
+.PHONY: setup hooks evals lint sim mock ingest daemon docs register connect clean
 
 setup:
 	$(UV) venv --python 3.11 .venv
 	$(UV) pip install --python $(PY) -r requirements.txt
+	$(MAKE) hooks
+
+hooks:
+	install -m 0755 .githooks/pre-commit .git/hooks/pre-commit
+	install -m 0755 .githooks/pre-push .git/hooks/pre-push
+	-git config --unset core.hooksPath 2>/dev/null
+	@echo "git hooks installed in .git/hooks: direct commits/pushes to main are blocked"
 
 evals:
 	$(PY) -m pytest evals -q
