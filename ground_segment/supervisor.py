@@ -111,29 +111,32 @@ def status() -> dict:
 
 
 def decision_log(limit: int = DECISION_ROWS) -> list[dict]:
-    """Newest decisions first, for the page. Empty when the DB is missing or briefly locked: never raises."""
+    """Newest decisions first, for the page. Raises sqlite3.Error when the DB is missing or locked: an
+    unreadable log must not look like an empty one."""
+    conn = sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True, timeout=2)
     try:
-        conn = sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True, timeout=2)
-        try:
-            rows = conn.execute("SELECT tick, created_at, actor, kind, message FROM decisions "
-                                "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        finally:
-            conn.close()
-        return [dict(zip(("tick", "created_at", "actor", "kind", "message"), r)) for r in rows]
-    except Exception:
-        return []
+        rows = conn.execute("SELECT tick, created_at, actor, kind, message FROM decisions "
+                            "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    finally:
+        conn.close()
+    return [dict(zip(("tick", "created_at", "actor", "kind", "message"), r)) for r in rows]
 
 
 _SNAPSHOT_LOCK = threading.Lock()
-_SNAPSHOT: dict = {"at": 0.0, "status": None, "decisions": []}
+_SNAPSHOT: dict = {"at": 0.0, "status": None, "decisions": [], "decisions_error": None}
 
 
-def snapshot() -> tuple[dict, list[dict]]:
-    """status() and the decision log, read from the DB at most once per SNAPSHOT_TTL_S."""
+def snapshot() -> tuple[dict, list[dict], str | None]:
+    """(status, decision log, decision-log error), read from the DB at most once per SNAPSHOT_TTL_S.
+    When the log cannot be read, the last good copy is kept and the error is returned with it."""
     with _SNAPSHOT_LOCK:
         if _SNAPSHOT["status"] is None or time.time() - _SNAPSHOT["at"] >= SNAPSHOT_TTL_S:
-            _SNAPSHOT.update(status=status(), decisions=decision_log(), at=time.time())
-        return _SNAPSHOT["status"], _SNAPSHOT["decisions"]
+            _SNAPSHOT.update(status=status(), at=time.time())
+            try:
+                _SNAPSHOT.update(decisions=decision_log(), decisions_error=None)
+            except Exception as exc:
+                _SNAPSHOT["decisions_error"] = repr(exc)[:200]
+        return _SNAPSHOT["status"], _SNAPSHOT["decisions"], _SNAPSHOT["decisions_error"]
 
 
 def health_problems(st: dict) -> list[str]:
@@ -158,6 +161,7 @@ def _usd(v, cents: bool = False) -> str:
         v = float(v)
     except (TypeError, ValueError):
         return "not known"
+    v = round(v, 2 if cents else 0)  # round first: -0.004 is $0.00, not a negative zero
     return ("−" if v < 0 else "") + (f"${abs(v):,.2f}" if cents else f"${abs(v):,.0f}")
 
 
@@ -230,7 +234,8 @@ _STATE_MARK = {"running": ("good", "✓", "Running"), "restarting": ("warning", 
                "exited": ("critical", "✕", "Exited")}
 
 
-def render_dashboard(st: dict, decisions: list[dict], now: float | None = None) -> str:
+def render_dashboard(st: dict, decisions: list[dict], decisions_error: str | None = None,
+                     now: float | None = None) -> str:
     """The status page as HTML. Every value from the DB or the network is escaped: decision text comes from
     Claude and can quote other teams, and the page is public."""
     def e(v) -> str:
@@ -275,7 +280,12 @@ def render_dashboard(st: dict, decisions: list[dict], now: float | None = None) 
         f'<td class="k">{e(d.get("kind"))}</td><td class="msg">{e(d.get("message"))}</td></tr>' for d in decisions)
     decisions_html = (f'<div class="card"><table><thead><tr><th>Tick</th><th>Time (UTC)</th><th>Who</th>'
                       f'<th>Kind</th><th>Decision and reasoning</th></tr></thead><tbody>{rows}</tbody></table></div>'
-                      if decisions else '<p class="sub">No decisions recorded yet.</p>')
+                      if decisions else "" if decisions_error else '<p class="sub">No decisions recorded yet.</p>')
+    if decisions_error:  # never show an unreadable log as an empty or a current one
+        decisions_html = (f'<p>{mark("warning", "!", "Decision log could not be read just now")}'
+                          f' <span class="note">({e(decisions_error)}). '
+                          f'{"Showing the last copy." if decisions else "Nothing to show yet."}</span></p>'
+                          + decisions_html)
 
     services = "".join(
         f'<tr><td>{e(name)}</td><td>{mark(*_STATE_MARK.get(s.get("state"), ("warning", "!", str(s.get("state")))))}'

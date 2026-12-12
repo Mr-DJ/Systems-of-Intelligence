@@ -1,6 +1,7 @@
 """The status page shows NEV, cash and the decision log to judges, and /status keeps serving JSON.
 Run: .venv/bin/python -m pytest tests/dev1 -q"""
 import json
+import sqlite3
 import sys
 import threading
 import time
@@ -46,7 +47,8 @@ def live_db(tmp_path, monkeypatch):
         "physical_off_earth_assets_value": 12427.8}})
     monkeypatch.setattr(ingestor, "STATE", {"connected": True, "last_packet_at": time.time() - 1.0,
                                             "last_error": None, "reconnects": 0})
-    monkeypatch.setattr(supervisor, "_SNAPSHOT", {"at": 0.0, "status": None, "decisions": []})
+    monkeypatch.setattr(supervisor, "_SNAPSHOT", {"at": 0.0, "status": None, "decisions": [],
+                                                  "decisions_error": None})
     return path
 
 
@@ -107,10 +109,34 @@ def test_page_renders_with_no_database_and_no_whoami(tmp_path, monkeypatch):
                                             "reconnects": 0})
     st = supervisor.status()
     assert "db_error" in st and st["healthy"] is False
-    assert supervisor.decision_log() == []
+    with pytest.raises(sqlite3.Error):
+        supervisor.decision_log()
     page = supervisor.render_dashboard(st, [])
     assert "Not healthy" in page and "not known" in page and "database:" in page
     assert supervisor.render_dashboard({}, [])  # even an empty status renders
+
+
+def test_unreadable_decision_log_is_not_shown_as_empty_and_keeps_the_last_copy(live_db, monkeypatch):
+    _, decisions, error = supervisor.snapshot()
+    assert len(decisions) == 2 and error is None
+
+    def locked(limit=0):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(supervisor, "decision_log", locked)
+    monkeypatch.setitem(supervisor._SNAPSHOT, "at", 0.0)
+    st, decisions, error = supervisor.snapshot()
+    assert len(decisions) == 2 and "database is locked" in error  # last good copy kept, error reported
+    page = supervisor.render_dashboard(st, decisions, error)
+    assert "could not be read just now" in page and "Showing the last copy." in page
+    assert "Hold: no launches to sso_polar" in page and "No decisions recorded yet." not in page
+    page = supervisor.render_dashboard(st, [], error)
+    assert "could not be read just now" in page and "No decisions recorded yet." not in page
+
+
+def test_money_rounds_before_it_takes_a_sign():
+    assert supervisor._usd(-0.004, True) == "$0.00" and supervisor._usd(-0.4) == "$0"
+    assert supervisor._usd(-0.32, True) == "−$0.32" and supervisor._usd(-1234.5) == "−$1,234"
+    assert supervisor._usd(2717640.47) == "$2,717,640" and supervisor._usd(None) == "not known"
 
 
 def test_http_routes_page_is_html_and_status_is_json(live_db):
