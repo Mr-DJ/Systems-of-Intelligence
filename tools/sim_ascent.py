@@ -9,7 +9,7 @@ Runs a flight_sw step(telem, mem) script for $0 so it can be tuned before paying
   --az outside the corridor is refused, like the server and the flight stand do.
 
 Approximations (not in the public spec, so this will not match the server exactly):
-  * fairing mass and bus mass are guesses (FAIRING_T, BUS_T below)
+  * fairing and frame mass (FAIRING_T, BUS_T below) are fitted to two stand runs, not read from the catalog
   * stage dry masses use the spec's dry-mass-floor formula
   * steering is instantaneous (no attitude dynamics), which the spec also implies
 Treat results as a filter before the paid test stand, not as proof.
@@ -23,8 +23,13 @@ MU = 3.986004418e14
 R = 6_371_000.0
 G0 = 9.80665
 ATM_TOP = 110_000.0
-FAIRING_T = 2.0   # guess
-BUS_T = 1.5       # guess: solar/radiator/avionics bus carried by stage 2
+# Calibrated against Dev 1's two flight-stand runs (issue #30: earth_andoya, azimuth -20, the old no-reserve
+# ascent script on origin/ground-segment). With these masses this sim reproduces the server to 0.01 t:
+#   payload 0 t:    18.63 t left in Stage 2, 32.83 t at cutoff   (stand: 18.63 t, 32.83 t)
+#   payload 12.5 t:  7.34 t left in Stage 2, 34.04 t at cutoff   (stand:  7.34 t, 34.05 t)
+# The Mk-I blueprint dry mass is the two stages (41.6 t) + launcher frame + fairing.
+FAIRING_T = 1.6   # dropped at fairing_jettison
+BUS_T = 4.21      # launcher frame, carried to orbit on the last stage
 MIN_SAFE_PERI = ATM_TOP + 35_000.0  # 145 km
 K_SG = 1.7415e-4             # Earth Sutton-Graves constant (PHYSICS_SPEC planetary table)
 UNFAIRED_QDOT_MAX = 280_000.0  # W/m^2, ascent RUD limit without fairing
@@ -189,6 +194,16 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
         throttle_out = thr
         pitch = math.radians(max(-90.0, min(90.0, float(cmd.get("pitch_deg", 90.0)))))
 
+        # stage_sep is handled before the cutoff check: Dev 1's stand script commands stage_sep together with
+        # throttle 0.0 and the server separated and flew on, so throttle 0 on that step is not a SECO.
+        if cmd.get("stage_sep") and stage < len(stages) - 1:
+            events.append(f"T+{t:.1f}s stage sep alt={alt/1e3:.1f} km {s['name']} fuel={fuel[stage]:.1f} t "
+                          f"v={math.hypot(vr, vt):.0f}")
+            if stage == 0:
+                mem["_s1sep"] = fuel[0]
+                sep_state = dict(t=t, alt_m=alt, downrange_m=th * R, v_r=vr, v_t=vt, fuel_t=fuel[0])
+            stage += 1
+            continue
         # SECO check: orbit counts only when the script commands cutoff inside the envelope
         if thr == 0.0 and alt > 0:
             ok = peri >= MIN_SAFE_PERI and ecc < 0.22 and apo < 4 * max(target_alt, MIN_SAFE_PERI)
@@ -199,14 +214,6 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
                         s2_fuel_left=fuel[-1], sep_state=sep_state, fuel_left=list(fuel), stage=stage,
                         mass_t=m / 1000.0)
 
-        if cmd.get("stage_sep") and stage < len(stages) - 1:
-            events.append(f"T+{t:.1f}s stage sep alt={alt/1e3:.1f} km {s['name']} fuel={fuel[stage]:.1f} t "
-                          f"v={math.hypot(vr, vt):.0f}")
-            if stage == 0:
-                mem["_s1sep"] = fuel[0]
-                sep_state = dict(t=t, alt_m=alt, downrange_m=th * R, v_r=vr, v_t=vt, fuel_t=fuel[0])
-            stage += 1
-            continue
         if cmd.get("fairing_jettison") and fairing:
             fairing = False
             events.append(f"T+{t:.1f}s fairing jettison alt={alt/1e3:.1f} km q={q:.0f}")
