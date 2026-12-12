@@ -15,11 +15,12 @@ def pkt(seq, tick=None, kind="telemetry_pulse", data=None):
 
 
 def packets(db):
-    return db.execute("SELECT stream_epoch, seq, kind FROM stream_packets ORDER BY stream_epoch, seq").fetchall()
+    return [tuple(r) for r in db.execute("SELECT stream_epoch, seq, kind FROM stream_packets ORDER BY stream_epoch, seq").fetchall()]
 
 
 def cursor(db):
-    return db.execute("SELECT stream_epoch, last_seq FROM stream_cursor WHERE id = 1").fetchone()
+    row = db.execute("SELECT stream_epoch, last_seq FROM stream_cursor WHERE id = 1").fetchone()
+    return tuple(row) if row else None
 
 
 def test_in_order_packets_are_stored_and_cursor_advances(db):
@@ -62,8 +63,6 @@ def test_packet_and_cursor_share_one_transaction(db):
     assert [r[1] for r in packets(db)] == [1]
 
 
-@pytest.mark.xfail(strict=True, reason="BUG for Dev 1: persist_packet sets the cursor to the packet's seq even "
-                   "when it is older than the cursor, so a late duplicate moves the cursor backwards.")
 def test_late_old_packet_does_not_move_cursor_backwards(db):
     for s in (1, 2, 3, 4, 5):
         persist_packet(db, 1, pkt(s))
@@ -84,7 +83,7 @@ def test_flight_playback_fills_flight_logs(db):
             "diagnostic": "", "achieved_apoapsis_m": 210000.0, "achieved_periapsis_m": 160000.0}
     persist_packet(db, 1, pkt(1, kind="flight_playback", data=data))
     row = db.execute("SELECT flight_id, outcome, achieved_periapsis_m FROM flight_logs").fetchone()
-    assert row == ("f-1", "success", 160000.0)
+    assert tuple(row) == ("f-1", "success", 160000.0)
 
 
 def test_recon_geoscan_fills_cells(db):
