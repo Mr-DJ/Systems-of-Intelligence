@@ -37,6 +37,11 @@ MAX_SPOT_TRADE_T = 500.0
 MAX_SOURCE_BYTES = 24_576
 RECEIPT_TIMEOUT_TICKS = 8
 STALE_TICKS = 8        # an unsent batch older than this is dropped, never sent
+# Steps decided from conditions that hold for one tick only (launch weather, the onward burn's window).
+# Their batch is posted on the tick it was decided or not at all: a retry on a later tick would launch
+# into weather nobody checked, or run the burn after its window.
+SAME_TICK_STEPS = ("launch", "onward")
+_EXPIRED = ("(? - tick >= ? OR (step IN (%s) AND ? > tick))" % ", ".join("'%s'" % x for x in SAME_TICK_STEPS))
 DEDUP_RECEIPT_TICKS = 2  # receipts of an already-queued batch arrive within this many ticks
 QUARANTINE_TICKS = 16  # after a timeout, send nothing for one stream-retention window
 _KEY_PART = re.compile(r"^[A-Za-z0-9_.\-]+$")
@@ -254,11 +259,13 @@ def next_to_send(conn: sqlite3.Connection) -> dict | None:
         if since is not None and now - since < QUARANTINE_TICKS:
             return None
     row = conn.execute(
-        "SELECT rowid, idempotency_key, actions_json, after_seq FROM actions_sent "
+        "SELECT rowid, idempotency_key, actions_json, after_seq, step, tick FROM actions_sent "
         "WHERE http_status IS NULL AND outcome IS NULL ORDER BY rowid LIMIT 1"
     ).fetchone()
     if row is None:
         return None
+    if row[4] in SAME_TICK_STEPS and now is not None and now > row[5]:
+        return None  # its tick is over: reconcile closes it on the next pass, nothing later jumps ahead of it
     if row[3] is None:  # first attempt: receipts can only arrive after this point in the stream
         with conn:
             conn.execute("UPDATE actions_sent SET after_seq = ? WHERE rowid = ?", (_stream_cursor(conn)[1], row[0]))
@@ -376,7 +383,7 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
     resolved = []
     for key, mission, step in conn.execute(
             "SELECT idempotency_key, mission, step FROM actions_sent WHERE http_status IS NULL AND outcome IS NULL "
-            "AND after_seq IS NULL AND ? - tick >= ? ORDER BY rowid", (current_tick, STALE_TICKS)).fetchall():
+            f"AND after_seq IS NULL AND {_EXPIRED} ORDER BY rowid", (current_tick, STALE_TICKS, current_tick)).fetchall():
         with conn:
             conn.execute("UPDATE actions_sent SET outcome = 'stale' WHERE idempotency_key = ?", (key,))
         resolved.append(Resolved(key, mission, step, "stale", ()))
@@ -384,7 +391,7 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
     # much later would act on old conditions, so stop and report it as unknown.
     for key, mission, step in conn.execute(
             "SELECT idempotency_key, mission, step FROM actions_sent WHERE http_status IS NULL AND outcome IS NULL "
-            "AND after_seq IS NOT NULL AND ? - tick >= ? ORDER BY rowid", (current_tick, STALE_TICKS)).fetchall():
+            f"AND after_seq IS NOT NULL AND {_EXPIRED} ORDER BY rowid", (current_tick, STALE_TICKS, current_tick)).fetchall():
         with conn:
             conn.execute("UPDATE actions_sent SET outcome = 'timeout', response_json = ? WHERE idempotency_key = ?",
                          (json.dumps({"timeout_tick": current_tick, "never_answered": True}), key))

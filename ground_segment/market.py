@@ -143,8 +143,10 @@ def compute_cluster_pflops(pass_bandwidth_kbps: float | None = None, junction_te
 def transmitter_mwh(node: str, gen_kw: float = 420.0, units: int = 1,
                     draw_kw: float = TRANSMITTER_DRAW_KW) -> float:
     """MWh/tick beamed = (generation - the module's own draw) x 8.64 h x orbital coupling x sunlit duty.
-    ASSUMPTION: everything the module generates beyond its own 12 kW draw is beamable."""
-    coupling = BEAM_COUPLING.get(node, 0.62 if node.startswith("leo") else 0.5)
+    ASSUMPTION: everything the module generates beyond its own 12 kW draw is beamable.
+    Only Earth orbital shells sell into beamed_energy (live SKILL.md v18.3: geo_ring 1.00, meo_ring and
+    sso_polar 0.88, LEO shells 0.62), so any other node, e.g. eml4_shipyard or lunar_gateway, returns 0."""
+    coupling = BEAM_COUPLING.get(node, 0.62 if node.startswith("leo") else 0.0)
     return max(0.0, gen_kw - draw_kw) / 1000.0 * SIM_HOURS_PER_TICK * coupling * sunlit_duty(node) * units
 
 
