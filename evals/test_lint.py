@@ -64,6 +64,19 @@ def test_linter_rejects_unsupported_construct(tmp_path, name):
     assert lint_vm_source(write(tmp_path, name, BAD_CASES[name]), "step"), f"{name} should be rejected"
 
 
+TUPLE_CASES = {
+    "tuple_return": "def f(x):\n    return x, x\n\ndef step(telem, mem):\n    return {}\n",
+    "tuple_unpack": "def step(telem, mem):\n    a, b = [1, 2]\n    return {}\n",
+}
+
+
+@pytest.mark.xfail(strict=True, reason="BUG for Dev 2: lint_vm.py accepts tuples, but the live VM has no tuple "
+                   "type (ascent_v2 failed to compile on the server at tick 1051: 'unexpected token Comma').")
+@pytest.mark.parametrize("name", sorted(TUPLE_CASES))
+def test_linter_rejects_tuples(tmp_path, name):
+    assert lint_vm_source(write(tmp_path, name, TUPLE_CASES[name]), "step")
+
+
 def test_linter_rejects_oversize_source(tmp_path):
     padding = "# " + "x" * 98 + "\n"
     src = GOOD + padding * (MAX_BYTES // len(padding) + 1)
