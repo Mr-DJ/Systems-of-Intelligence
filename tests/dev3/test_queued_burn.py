@@ -304,3 +304,11 @@ def test_a_craft_in_transit_while_its_burn_is_still_open_is_not_held():
     moving = {"tick": 2972, "assemblies": [asm("sso_polar", in_transit=True)]}
     assert ms.on_telemetry(m, moving, onward_open=True).state == "AT_STOPOVER"  # its receipt is still to come
     assert ms.on_telemetry(m, moving).state == "HOLD"
+
+
+def test_a_batch_failing_while_the_mission_is_already_on_hold_keeps_where_it_stopped():
+    from ground_segment.missions import Mission, on_batch
+    held = Mission("m1", "HOLD", {"assembly_id": "asm-1", "destination_node": "sso_polar",
+                                  "hold_from": "AT_STOPOVER", "hold_reason": "first"})
+    again = on_batch(held, "onward", "failed", ())
+    assert again.state == "HOLD" and again.data["hold_from"] == "AT_STOPOVER"

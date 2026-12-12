@@ -111,7 +111,9 @@ class Step:
 
 
 def _hold(m: Mission, reason: str) -> Mission:
-    return replace(m, state="HOLD", attempts=m.attempts + 1, data={**m.data, "hold_from": m.state, "hold_reason": reason})
+    # Already on HOLD (a late batch failed): keep where it stopped, or resume would restart it from PLANNED.
+    stopped_at = m.data.get("hold_from", "PLANNED") if m.state == "HOLD" else m.state
+    return replace(m, state="HOLD", attempts=m.attempts + 1, data={**m.data, "hold_from": stopped_at, "hold_reason": reason})
 
 
 def _assembly(snapshot: dict, assembly_id: str) -> dict | None:
