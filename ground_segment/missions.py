@@ -42,6 +42,23 @@ ascent of this flight program is on record in `flight_logs`, the payload is insi
 vehicle is on the pad and healthy, and the telemetry is fresh. Otherwise nothing is sent and the reasons
 are written once to `decisions` as an alert.
 
+A queued onward burn (store-and-forward): the receipt can be a queue notice ("QUEUED FOR PASS (qcmd-...)",
+with command_id and execute_tick) instead of the burn itself. If execute_tick is after the window's departure
+tick the burn would be solved late, so the mission closes that batch, sends one free `cancel_queued_command`
+(step "cancel-onward") and, once the cancel is done, waits for the next window with the same approval. A
+failed or unanswered cancel parks the mission in HOLD with an alert (the late burn may still execute). An
+on-time queued burn is left alone. The burn is not sent at all when telemetry says the craft is outside a
+`high_gain_pass` on the send tick (that window is skipped with an alert), so a queued burn should be rare.
+The cancel is sent only when it can run before the burn's `queued_for_pass_tick`; otherwise the mission goes
+to HOLD at once (the late burn will execute). With no `queued_for_pass_tick` on the notice the cancel is
+sent once and an alert says its outcome is uncertain. A craft seen in transit while the mission is still
+AT_STOPOVER with no burn open means a burn ran that was not accounted for: HOLD, never a second burn.
+ASSUMED, NOT VERIFIED: that a queued burn can be cancelled before its queued_for_pass_tick uplink and not
+on or after it; that the cancel answers with one receipt (its wording is unknown, so it is matched by
+order, never to a launch receipt); that a cancelled command sends no execution receipt; that the craft's
+`link_tier` in the pulse of the send tick still holds one tick later, when the burn executes. We have no
+recorded sample of a queued onward burn.
+
 CLI (never sends anything itself; the armed daemon does):
   python -m ground_segment.missions add <mission_id> '<json>'
   python -m ground_segment.missions approve <mission_id> fuel|launch|onward
@@ -59,7 +76,7 @@ import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .dispatcher import MAX_SPOT_TRADE_T, QUARANTINE_TICKS, RECEIPT_TIMEOUT_TICKS, Resolved
+from .dispatcher import MAX_SPOT_TRADE_T, QUARANTINE_TICKS, RECEIPT_TIMEOUT_TICKS, Resolved, _stored, close_cancelled
 
 ROOT = Path(__file__).resolve().parent.parent
 CASH_FLOOR = 500_000.0
@@ -94,7 +111,9 @@ class Step:
 
 
 def _hold(m: Mission, reason: str) -> Mission:
-    return replace(m, state="HOLD", attempts=m.attempts + 1, data={**m.data, "hold_from": m.state, "hold_reason": reason})
+    # Already on HOLD (a late batch failed): keep where it stopped, or resume would restart it from PLANNED.
+    stopped_at = m.data.get("hold_from", "PLANNED") if m.state == "HOLD" else m.state
+    return replace(m, state="HOLD", attempts=m.attempts + 1, data={**m.data, "hold_from": stopped_at, "hold_reason": reason})
 
 
 def _assembly(snapshot: dict, assembly_id: str) -> dict | None:
@@ -147,6 +166,22 @@ def window_missed(m: Mission, tick: int) -> bool:
     """True when a craft at the stopover has departure windows and all of them are past."""
     leg = m.data.get("onward") or {}
     return m.state == "AT_STOPOVER" and bool(_windows(leg)) and _next_window(leg, tick) is None
+
+
+def no_pass_skip(m: Mission, snapshot: dict) -> dict | None:
+    """The window whose burn is due on this tick but is not sent, because the craft is outside a comms pass:
+    the burn would be queued (store-and-forward) and solved late. None when the burn may go. A craft with no
+    `link_tier` in telemetry (or not in telemetry) is unknown, and unknown is not a reason to skip."""
+    d = m.data
+    leg, tick = d.get("onward") or {}, snapshot.get("tick", 0)
+    window = _next_window(leg, tick)
+    if m.state != "AT_STOPOVER" or "onward" not in d.get("approved", []) or window is None or window[0] != tick:
+        return None
+    craft = _assembly(snapshot, leg.get("assembly_id") or d["assembly_id"]) or {}
+    tier = craft.get("link_tier")  # PROTOCOL_ICD 5.3: high_gain_pass | low_rate_beacon | occluded_blackout
+    if tier is None or tier == "high_gain_pass":
+        return None
+    return {"depart_tick": tick + int(leg.get("lead_ticks", 1)), "link_tier": tier}
 
 
 def good_flight(outcome: str | None, periapsis_m: float | None) -> bool:
@@ -238,6 +273,9 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
             return Step("launch", [launch])
     elif m.state == "AT_STOPOVER":
         leg, tick = d["onward"], snapshot.get("tick", 0)
+        queued = d.get("onward_queued") or {}
+        if queued.get("late"):  # free, so no approval; repeated only if it never reached the outbox
+            return Step("cancel-onward", [{"kind": "cancel_queued_command", "command_id": queued["command_id"]}])
         timed = bool(_windows(leg))
         window = _next_window(leg, tick)  # (tick to send on, tof_hours), or None when every window is past
         # A craft left waiting with no site program overheats and stops dodging debris (our own stream,
@@ -251,6 +289,8 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
         # With a window the burn goes on its tick only: the server solves the transfer at the tick the
         # burn executes, and one tick late costs more than twice the delta-v (#54). A missed window is
         # never sent; MissionPolicy holds the mission instead. Without a window it goes at once.
+        if no_pass_skip(m, snapshot):  # never send the burn into a queue; MissionPolicy alerts
+            return None
         if "onward" in approved and (not timed or (window is not None and window[0] == tick)):
             burn = {"kind": "launch_transit", "assembly_id": leg.get("assembly_id") or d["assembly_id"],
                     "destination_node": leg["destination_node"],
@@ -278,6 +318,8 @@ def on_batch(m: Mission, step: str, outcome: str, receipts: tuple[dict, ...] = (
     """The mission after one of its batches resolved (done | failed | timeout)."""
     if step == "bind-craft":  # never a reason to stop: the onward burn matters more than the bind
         return replace(m, data={**m.data, "craft_bind": outcome})
+    if step == "cancel-onward":
+        return _after_cancel(m, outcome)
     if outcome != "done":
         why = "; ".join(r.get("summary") or "" for r in receipts if not r.get("ok")) or "no receipt"
         return _hold(m, f"{step} {outcome}: {why}")
@@ -298,8 +340,28 @@ def on_batch(m: Mission, step: str, outcome: str, receipts: tuple[dict, ...] = (
     return m
 
 
-def on_telemetry(m: Mission, snapshot: dict, flight_outcome: str | None = None) -> Mission:
-    """The mission after a new telemetry pulse (and the latest flight result since launch, if any)."""
+def _after_cancel(m: Mission, outcome: str) -> Mission:
+    """A person already approved this burn, so "onward" stays approved for the next window."""
+    data = {k: v for k, v in m.data.items() if k != "onward_queued"}
+    q = m.data.get("onward_queued") or {}
+    if outcome == "done":  # the spent window is already past by tick; recorded for the operator
+        spent = data.get("spent_windows", []) + [q.get("depart_tick")]
+        return replace(m, data={**data, "onward_sent": False, "spent_windows": spent})
+    return _hold(replace(m, data={**data, "onward_cancel_failed": q}),
+                 f"cancel of the late onward burn {outcome}: the burn {q.get('command_id')} may still execute at "
+                 f"tick {q.get('execute_tick')}, after its window (departure tick {q.get('depart_tick')}). "
+                 "Check the craft before resuming")
+
+
+def _cancel_in_time(q: dict, tick: int) -> bool:
+    """A cancel works only before the command's queued_for_pass_tick (ACTIONS_REF), and one posted during
+    `tick` runs at `tick + 1` at the earliest. An unknown pass tick is not a reason to withhold a free cancel."""
+    return q.get("pass_tick") is None or tick + 1 < q["pass_tick"]
+
+
+def on_telemetry(m: Mission, snapshot: dict, flight_outcome: str | None = None, onward_open: bool = False) -> Mission:
+    """The mission after a new telemetry pulse (and the latest flight result since launch, if any).
+    `onward_open`: the onward burn's batch is sent and still waits for its receipt."""
     d = m.data
     if m.state == "FUELED":
         return replace(m, state="AWAITING_WEATHER")
@@ -316,6 +378,14 @@ def on_telemetry(m: Mission, snapshot: dict, flight_outcome: str | None = None) 
         if asm is None and snapshot["tick"] - (d.get("launched_tick") or snapshot["tick"]) > MISSING_ASSEMBLY_TICKS:
             return _hold(m, "assembly missing from telemetry after launch")
     if m.state == "AT_STOPOVER":
+        # In transit with no burn on record: a burn we did not account for has run (a "cancelled" one, or
+        # another sender's). Stop here, so a second paid burn is never sent.
+        ids = (d["assembly_id"], (d.get("onward") or {}).get("assembly_id"))
+        moving = next((i for i in ids if i and (_assembly(snapshot, i) or {}).get("in_transit")), None)
+        if moving and not d.get("onward_sent") and not onward_open:
+            return _hold(m, f"craft {moving} is in transit although no onward burn is recorded as sent: a burn "
+                            "that was not accounted for has executed (a late or cancelled queued burn?). No "
+                            "further burn is sent. Check where the craft is going before resuming")
         gone = _craft(snapshot, d) is None
         if gone and snapshot["tick"] - d.get("stopover_tick", snapshot["tick"]) > STOPOVER_MISSING_TICKS:
             return _hold(m, "assembly missing from telemetry at the stopover")
@@ -437,17 +507,27 @@ class MissionPolicy:
         intents = []
         for m in active(conn):
             m = self._catch_up(conn, m, snapshot["tick"])
+            m = self._queued_onward(conn, m, snapshot["tick"])
             if m.state not in ACTIVE:
                 continue
-            moved = on_telemetry(m, snapshot, self._flight_outcome(conn, m))
+            onward_open = conn.execute("SELECT 1 FROM actions_sent WHERE mission = ? AND step = 'onward' "
+                                       "AND outcome IS NULL", (m.mission_id,)).fetchone() is not None
+            moved = on_telemetry(m, snapshot, self._flight_outcome(conn, m), onward_open)
             if moved != m:
                 save(conn, moved, snapshot["tick"])
                 self._warn_if_stuck_at_stopover(conn, m, moved, snapshot["tick"])
             busy = conn.execute("SELECT 1 FROM actions_sent WHERE mission = ? AND outcome IS NULL",
                                 (m.mission_id,)).fetchone()
             step = None if busy else next_step(moved, snapshot)
+            if not busy and step is None:
+                moved = self._note_skipped_window(conn, moved, snapshot)
             if not busy and step is None and window_missed(moved, snapshot["tick"]):
-                held = _hold(moved, "the onward window was missed; a late burn is not sent. Replan the "
+                skipped = (moved.data.get("skipped_windows") or [None])[-1]
+                last = max(_windows(moved.data["onward"]))[0] + int(moved.data["onward"].get("lead_ticks", 1))
+                why = (f": the last window (departure tick {last}) was skipped because the craft was not in a "
+                       f"comms pass (link_tier {skipped['link_tier']})"
+                       if skipped and skipped["depart_tick"] == last else "")
+                held = _hold(moved, f"the onward window was missed{why}; a late burn is not sent. Replan the "
                                     "transfer, set onward.windows, then resume")
                 save(conn, held, snapshot["tick"])
                 self._warn_if_stuck_at_stopover(conn, moved, held, snapshot["tick"])
@@ -498,6 +578,80 @@ class MissionPolicy:
             alert(conn, tick or stream_tick(conn) or 0, after.mission_id,
                   f"mission {after.mission_id} is on HOLD at the stopover {after.data['destination_node']}: "
                   f"{after.data.get('hold_reason')}. The craft is waiting there until a person resumes it")
+
+    @staticmethod
+    def _note_skipped_window(conn: sqlite3.Connection, m: Mission, snapshot: dict) -> Mission:
+        """Alert once, and record on the mission, a window whose burn was not sent for lack of a comms pass."""
+        skip = no_pass_skip(m, snapshot)
+        if skip is None or skip in m.data.get("skipped_windows", []):
+            return m
+        from .daemon import alert
+        leg = m.data["onward"]
+        nxt = _next_window(leg, snapshot["tick"] + 1)
+        alert(conn, snapshot["tick"], m.mission_id,
+              f"onward burn of {m.mission_id} for the window departing at tick {skip['depart_tick']} was not sent: "
+              f"craft {leg.get('assembly_id') or m.data['assembly_id']} is not in a comms pass (link_tier "
+              f"{skip['link_tier']}), so the burn would be queued and run late. "
+              + (f"The next window is sent at tick {nxt[0]}" if nxt else "No window is left: the mission will HOLD"))
+        m = replace(m, data={**m.data, "skipped_windows": m.data.get("skipped_windows", []) + [skip]})
+        save(conn, m, snapshot["tick"])
+        return m
+
+    @staticmethod
+    def _queued_onward(conn: sqlite3.Connection, m: Mission, tick: int) -> Mission:
+        """Record the queue notice of the open onward batch on the mission. When it would execute after the
+        window's departure tick, mark the batch applied and, if a cancel can still run before the burn's
+        uplink, close it in the outbox (next_step then sends the cancel); if not, HOLD at once. The notice
+        reaches us only through actions_sent: reconcile stores it there when it marks the batch accepted,
+        and emits no Resolved until the execution receipt. Safe to repeat after a crash."""
+        from .daemon import alert
+        leg = m.data.get("onward") or {}
+        if m.state != "AT_STOPOVER" or not _windows(leg):
+            return m
+        q = m.data.get("onward_queued") or {}
+        if q.get("late") and not _cancel_in_time(q, tick):  # recorded earlier, but the cancel never went out
+            return MissionPolicy._cannot_cancel(conn, m, q, tick)
+        row = conn.execute("SELECT idempotency_key, tick, response_json FROM actions_sent WHERE mission = ? "
+                           "AND step = 'onward' AND outcome IS NULL ORDER BY rowid DESC LIMIT 1",
+                           (m.mission_id,)).fetchone()
+        notice = (_stored(row[2]).get("queued") or [None])[0] if row else None
+        if notice is None:
+            return m
+        if q.get("key") != row[0]:
+            depart = row[1] + int(leg.get("lead_ticks", 1))  # the batch was decided on the window's send tick
+            q = {"key": row[0], "command_id": notice["command_id"], "execute_tick": notice["execute_tick"],
+                 "pass_tick": notice.get("queued_for_pass_tick"),
+                 "depart_tick": depart, "late": (notice["execute_tick"] or 0) > depart}
+            data = {**m.data, "onward_queued": q}
+            if q["late"]:
+                data["applied"] = data.get("applied", []) + [row[0]]
+            m = replace(m, data=data)
+            save(conn, m, tick)
+            if q["late"] and not _cancel_in_time(q, tick):
+                # The batch stays open in the outbox: the burn will run, and its receipt belongs to it.
+                return MissionPolicy._cannot_cancel(conn, m, q, tick)
+            if q["late"] and q["pass_tick"] is None:
+                alert(conn, tick, m.mission_id,
+                      f"onward burn {q['command_id']} of {m.mission_id} is queued to execute at tick "
+                      f"{q['execute_tick']}, after its window (departure tick {depart}). A cancel is being sent, "
+                      "but the notice gave no queued_for_pass_tick, so whether the cancel is in time is "
+                      "uncertain: the burn may still execute. Watch the craft")
+        if q["late"]:
+            close_cancelled(conn, row[0], [notice["seq"]])
+        return m
+
+    @staticmethod
+    def _cannot_cancel(conn: sqlite3.Connection, m: Mission, q: dict, tick: int) -> Mission:
+        data = {k: v for k, v in m.data.items() if k != "onward_queued"}
+        held = _hold(replace(m, data={**data, "onward_cancel_failed": q}),
+                     f"the late onward burn {q.get('command_id')} cannot be cancelled (its uplink is at tick "
+                     f"{q.get('pass_tick')}; a cancel posted at tick {tick} runs at tick {tick + 1} at the "
+                     f"earliest) and will execute at tick {q.get('execute_tick')}, after its window (departure "
+                     f"tick {q.get('depart_tick')}). No cancel and no further burn is sent. Check the craft "
+                     "before resuming")
+        save(conn, held, tick)
+        MissionPolicy._warn_if_stuck_at_stopover(conn, m, held, tick)
+        return held
 
     @staticmethod
     def _catch_up(conn: sqlite3.Connection, m: Mission, tick: int) -> Mission:
