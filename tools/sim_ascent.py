@@ -9,7 +9,7 @@ Runs a flight_sw step(telem, mem) script for $0 so it can be tuned before paying
   --az outside the corridor is refused, like the server and the flight stand do.
 
 Approximations (not in the public spec, so this will not match the server exactly):
-  * fairing mass and bus mass are guesses (FAIRING_T, BUS_T below)
+  * fairing and frame mass (FAIRING_T, BUS_T below) are fitted to two stand runs, not read from the catalog
   * stage dry masses use the spec's dry-mass-floor formula
   * steering is instantaneous (no attitude dynamics), which the spec also implies
 Treat results as a filter before the paid test stand, not as proof.
@@ -23,8 +23,13 @@ MU = 3.986004418e14
 R = 6_371_000.0
 G0 = 9.80665
 ATM_TOP = 110_000.0
-FAIRING_T = 2.0   # guess
-BUS_T = 1.5       # guess: solar/radiator/avionics bus carried by stage 2
+# Calibrated against Dev 1's two flight-stand runs (issue #30: earth_andoya, azimuth -20, the old no-reserve
+# ascent script on origin/ground-segment). With these masses this sim reproduces the server to 0.01 t:
+#   payload 0 t:    18.63 t left in Stage 2, 32.83 t at cutoff   (stand: 18.63 t, 32.83 t)
+#   payload 12.5 t:  7.34 t left in Stage 2, 34.04 t at cutoff   (stand:  7.34 t, 34.05 t)
+# The Mk-I blueprint dry mass is the two stages (41.6 t) + launcher frame + fairing.
+FAIRING_T = 1.6   # dropped at fairing_jettison
+BUS_T = 4.21      # launcher frame, carried to orbit on the last stage
 MIN_SAFE_PERI = ATM_TOP + 35_000.0  # 145 km
 K_SG = 1.7415e-4             # Earth Sutton-Graves constant (PHYSICS_SPEC planetary table)
 UNFAIRED_QDOT_MAX = 280_000.0  # W/m^2, ascent RUD limit without fairing
@@ -55,6 +60,34 @@ for s in STAGES:
 FAIRING_D, FAIRING_L = 4.8, 12.5
 MAX_Q = 52_000.0
 
+# PHYSICS_SPEC "Propellant Chemistry": base vacuum Isp (s), tank mass fraction
+PROPELLANTS = {"kerolox": (342.0, 0.042), "methalox": (378.0, 0.048), "hydrolox": (455.0, 0.075)}
+
+
+def make_vehicle(name, stages, fairing_d, fairing_l, fairing_t=FAIRING_T, bus_t=BUS_T):
+    """A launcher for fly(vehicle=...). Each stage: dict(name, propellant, prop, n, f_eng, eps, reusable).
+    Dry mass comes from the spec's dry-mass floor and Isp from the nozzle ratio, as for the Mk-I above."""
+    built = []
+    for st in stages:
+        isp_base, tank = PROPELLANTS[st["propellant"]]
+        st = dict(st, isp_base=isp_base, tank=tank)
+        st["dry"] = stage_dry_mass(st["prop"], tank, st["n"] * st["f_eng"], st["n"], st["eps"], st["reusable"])
+        st["isp_vac"] = isp_vac(isp_base, st["eps"])
+        built.append(st)
+    return dict(name=name, stages=built, fairing_d=fairing_d, fairing_l=fairing_l, fairing_t=fairing_t, bus_t=bus_t)
+
+
+# Heavy-3S (bp-38505, designed at tick 2339, issue #54). The receipt gives 93.7 t total dry; the dry-mass floor
+# gives 88.0 t for the three stages, so 5.7 t is launcher frame + fairing. The default follows the Mk-I
+# calibration above: the 4.21 t frame rides to orbit on the last stage and the rest (1.49 t) is fairing.
+# Worst case: bus_t=5.7, fairing_t=0.0.
+def heavy_3s(fairing_t=1.49, bus_t=BUS_T):
+    return make_vehicle("Heavy-3S", [
+        dict(name="S1", propellant="methalox", prop=650.0, n=20, f_eng=1100.0, eps=16.0, reusable=False),
+        dict(name="S2", propellant="hydrolox", prop=320.0, n=4, f_eng=1000.0, eps=120.0, reusable=False),
+        dict(name="S3", propellant="hydrolox", prop=100.0, n=1, f_eng=480.0, eps=120.0, reusable=False),
+    ], fairing_d=5.0, fairing_l=14.0, fairing_t=fairing_t, bus_t=bus_t)
+
 
 def atmosphere(h_asl, atm_disp):
     if h_asl >= ATM_TOP:
@@ -75,8 +108,8 @@ def wind(h_asl, live_shear, wind_disp):
     return wind_disp * 26.0 * math.exp(-0.5 * z * z)
 
 
-def drag_coeff(mach, fairing):
-    f = max(1.5, min(12.0, FAIRING_L / FAIRING_D)) if fairing else 2.8
+def drag_coeff(mach, fairing, fairing_l=FAIRING_L, fairing_d=FAIRING_D):
+    f = max(1.5, min(12.0, fairing_l / fairing_d)) if fairing else 2.8
     cd = max(0.14, min(0.34, 0.34 / math.sqrt(f)))
     cd += 0.28 * math.exp(-((mach - 1.05) / 0.32) ** 2)
     if mach > 1.25:
@@ -104,7 +137,10 @@ def load_step(path):
 
 
 def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0, seed=None, target_alt=220_000.0,
-        verbose=False, t_max=1200.0, max_q=None):
+        verbose=False, t_max=1200.0, max_q=None, vehicle=None):
+    """vehicle: a make_vehicle() dict with any number of stages; default is the Starter Lifter Mk-I."""
+    veh = vehicle or dict(stages=STAGES, fairing_d=FAIRING_D, fairing_l=FAIRING_L, fairing_t=FAIRING_T, bus_t=BUS_T)
+    stages = veh["stages"]
     q_lim_faired = max_q if max_q else MAX_Q
     rng = random.Random(seed)
     atm_disp = rng.uniform(0.985, 1.015) if seed is not None else 1.0
@@ -114,7 +150,7 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
     v_rot = 465.1 * math.cos(math.radians(lat)) * math.sin(math.radians(az))
     r, th, vr, vt = R, 0.0, 0.0, v_rot
     stage = 0
-    fuel = [s["prop"] for s in STAGES]
+    fuel = [s["prop"] for s in stages]
     fairing = True
     mem = {}
     dt, t = 0.5, 0.0
@@ -123,8 +159,8 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
     sep_state = None  # Stage 1 state at stage_sep, the initial condition for tools/sim_landing.py
 
     def mass_kg():
-        m = sum(STAGES[i]["dry"] + fuel[i] for i in range(stage, len(STAGES)))
-        return (m + payload + BUS_T + (FAIRING_T if fairing else 0.0)) * 1000.0
+        m = sum(stages[i]["dry"] + fuel[i] for i in range(stage, len(stages)))
+        return (m + payload + veh["bus_t"] + (veh["fairing_t"] if fairing else 0.0)) * 1000.0
 
     throttle_out = 0.0
     g_now = 0.0
@@ -136,7 +172,7 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
         v_air = math.hypot(vr, v_air_t)
         mach = v_air / a_snd
         q = 0.5 * rho * v_air * v_air
-        s = STAGES[stage]
+        s = stages[stage]
         loss = max(0.0, min(0.72, (p_amb / 101_325.0) * (0.045 + 0.0072 * s["eps"])))
         eta = max(0.20, 1.0 - loss)
         f_max_kn = s["n"] * s["f_eng"] * eta * thrust_disp
@@ -159,6 +195,16 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
         throttle_out = thr
         pitch = math.radians(max(-90.0, min(90.0, float(cmd.get("pitch_deg", 90.0)))))
 
+        # stage_sep is handled before the cutoff check: Dev 1's stand script commands stage_sep together with
+        # throttle 0.0 and the server separated and flew on, so throttle 0 on that step is not a SECO.
+        if cmd.get("stage_sep") and stage < len(stages) - 1:
+            events.append(f"T+{t:.1f}s stage sep alt={alt/1e3:.1f} km {s['name']} fuel={fuel[stage]:.1f} t "
+                          f"v={math.hypot(vr, vt):.0f}")
+            if stage == 0:
+                mem["_s1sep"] = fuel[0]
+                sep_state = dict(t=t, alt_m=alt, downrange_m=th * R, v_r=vr, v_t=vt, fuel_t=fuel[0])
+            stage += 1
+            continue
         # SECO check: orbit counts only when the script commands cutoff inside the envelope
         if thr == 0.0 and alt > 0:
             ok = peri >= MIN_SAFE_PERI and ecc < 0.22 and apo < 4 * max(target_alt, MIN_SAFE_PERI)
@@ -166,14 +212,9 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
             events.append(f"T+{t:.1f}s SECO apo={apo/1e3:.1f} km peri={peri/1e3:.1f} km e={ecc:.3f}")
             return dict(outcome=outcome, t=t, apo_km=apo / 1e3, peri_km=peri / 1e3, ecc=ecc,
                         peak_q=peak_q, peak_g=peak_g, s1_fuel_at_sep=mem.get("_s1sep"), events=events,
-                        s2_fuel_left=fuel[-1], sep_state=sep_state)
+                        s2_fuel_left=fuel[-1], sep_state=sep_state, fuel_left=list(fuel), stage=stage,
+                        mass_t=m / 1000.0)
 
-        if cmd.get("stage_sep") and stage == 0:
-            events.append(f"T+{t:.1f}s stage sep alt={alt/1e3:.1f} km S1 fuel={fuel[0]:.1f} t v={math.hypot(vr, vt):.0f}")
-            mem["_s1sep"] = fuel[0]
-            sep_state = dict(t=t, alt_m=alt, downrange_m=th * R, v_r=vr, v_t=vt, fuel_t=fuel[0])
-            stage = 1
-            continue
         if cmd.get("fairing_jettison") and fairing:
             fairing = False
             events.append(f"T+{t:.1f}s fairing jettison alt={alt/1e3:.1f} km q={q:.0f}")
@@ -181,7 +222,7 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
         # fuel exhaustion
         f_n = f_max_kn * 1000.0 * thr if fuel[stage] > 0 else 0.0
         mdot = f_n / (s["isp_vac"] * eta * G0) / 1000.0  # t/s
-        if fuel[stage] <= 0 and stage == len(STAGES) - 1:
+        if fuel[stage] <= 0 and stage == len(stages) - 1:
             return dict(outcome="fuel_exhausted", t=t, apo_km=apo / 1e3, peri_km=peri / 1e3, ecc=ecc,
                         peak_q=peak_q, peak_g=peak_g, events=events, s2_fuel_left=0.0)
 
@@ -197,7 +238,7 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
         if alt < -1.0:
             return dict(outcome="impact", t=t, events=events)
 
-        cd_a = drag_coeff(mach, fairing) * math.pi * (max(1.0, FAIRING_D) / 2) ** 2
+        cd_a = drag_coeff(mach, fairing, veh["fairing_l"], veh["fairing_d"]) * math.pi * (max(1.0, veh["fairing_d"]) / 2) ** 2
         f_r, f_t = f_n * math.sin(pitch), f_n * math.cos(pitch)
 
         def deriv(rr, vvr, vvt):
