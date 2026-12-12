@@ -30,6 +30,10 @@ def step(telem, mem):
     TARGET_H = 230000.0      # m, altitude Stage 3 steers to and the apoapsis cap (3x) for cutoff
     TARGET_H2 = 260000.0     # m, altitude Stage 2 steers to: hand over high, Stage 3 cannot hold altitude
     SECO_PERI = 160000.0     # m, server minimum is 145 km
+    SECO_PERI_MIN = 149000.0 # m, perigee the last-chance cutoff accepts
+    APO_GIVE_UP = 320000.0   # m, apoapsis above which the last-chance cutoff applies
+    H_FLOOR = 175000.0       # m, below this a sinking Stage 3 may pitch up harder
+    S_MAX_LOW = 0.8          # Stage 3 sine limit below H_FLOOR
     MAX_G = 5.0
     PITCH_END = 30.0         # deg, Stage 1 pitch held above TURN_END
     TURN_END = 50000.0       # m
@@ -53,6 +57,11 @@ def step(telem, mem):
     ecc = orb[2]
 
     if peri >= SECO_PERI and ecc < 0.2 and apo < 3.0 * TARGET_H:
+        return {"throttle": 0.0, "pitch_deg": 0.0}
+    # Last-chance cutoff (issue #67). A weak Stage 3 circularises low: perigee stops rising while apoapsis climbs,
+    # so the cutoff above is never met and the stage would burn dry. Once apoapsis is past APO_GIVE_UP the orbit
+    # only gets worse, so cut off as soon as perigee clears the server's 145 km rule with a little margin.
+    if peri >= SECO_PERI_MIN and ecc < 0.2 and apo > APO_GIVE_UP:
         return {"throttle": 0.0, "pitch_deg": 0.0}
 
     stage = telem["stage_idx"]
@@ -94,6 +103,8 @@ def step(telem, mem):
         a_r_need = g_loc - vt * vt / r + 0.06 * (vr_des - vr)
         a_thr = acc_max * throttle
         s_max = S_MAX_2 if stage == 1 else S_MAX_3
+        if stage == 2 and alt < H_FLOOR and vr < 0.0:
+            s_max = S_MAX_LOW
         s = clamp(a_r_need / a_thr, S_MIN, s_max) if a_thr > 0.0 else 0.0
         pitch = degrees(asin(s))
 
