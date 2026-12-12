@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -30,6 +31,7 @@ from .missions import CASH_FLOOR, MissionPolicy
 
 ROOT = Path(__file__).resolve().parent.parent
 POLL_SECONDS = 0.5  # a game tick is 2.5 s; poll the DB faster than that
+STALE_AFTER_S = 4 * 2.5  # a pulse older than 4 ticks means the ingestor stalled; do not decide on it
 
 
 @dataclass(frozen=True)
@@ -271,14 +273,49 @@ def alert(conn: sqlite3.Connection, tick: int, ref: str, message: str) -> None:
 
 def latest_telemetry(conn: sqlite3.Connection) -> dict | None:
     row = conn.execute(
-        "SELECT tick, payload_json FROM stream_packets WHERE kind = 'telemetry_pulse' "
-        "ORDER BY stream_epoch DESC, seq DESC LIMIT 1"
+        "SELECT tick, payload_json, strftime('%s','now') - strftime('%s', received_at) FROM stream_packets "
+        "WHERE kind = 'telemetry_pulse' ORDER BY stream_epoch DESC, seq DESC LIMIT 1"
     ).fetchone()
     if row is None:
         return None
     snap = json.loads(row[1])
     snap["tick"] = int(row[0])
+    snap["age_s"] = row[2]  # seconds since the ingestor stored it (received_at is UTC)
     return snap
+
+
+# ---------------------------------------------------------------- halt switch, stale guard, reject dedup
+
+_halt_seen: dict[int, bool] = {}  # per connection, so a state change is logged once, not every tick
+
+
+def is_halted(conn: sqlite3.Connection) -> bool:
+    """True when the latest halt/resume row in `decisions` is a halt."""
+    row = conn.execute("SELECT kind FROM decisions WHERE kind IN ('halt', 'resume') ORDER BY id DESC LIMIT 1").fetchone()
+    halted = row is not None and row[0] == "halt"
+    if _halt_seen.get(id(conn), False) != halted:
+        log("halted" if halted else "resumed")
+    _halt_seen[id(conn)] = halted
+    return halted
+
+
+def set_halt(conn: sqlite3.Connection, kind: str, reason: str) -> None:
+    with conn:
+        conn.execute("INSERT INTO decisions (actor, kind, ref, message) VALUES (?,?,?,?)", ("operator", kind, "halt", reason))
+
+
+def note_staleness(conn: sqlite3.Connection, snapshot: dict) -> bool:
+    """True when the snapshot is too old to act on. One alert when it turns stale, one when it recovers."""
+    age = snapshot.get("age_s")
+    stale = age is not None and age > STALE_AFTER_S
+    row = conn.execute("SELECT ref FROM decisions WHERE kind = 'alert' AND ref IN ('snapshot_stale', 'snapshot_fresh') "
+                       "ORDER BY id DESC LIMIT 1").fetchone()
+    was_stale = row is not None and row[0] == "snapshot_stale"
+    if stale and not was_stale:
+        alert(conn, snapshot["tick"], "snapshot_stale", f"telemetry is {age:.0f}s old (limit {STALE_AFTER_S:.0f}s); not deciding")
+    elif was_stale and not stale:
+        alert(conn, snapshot["tick"], "snapshot_fresh", "telemetry is fresh again; deciding resumes")
+    return stale
 
 
 def tick_once(conn: sqlite3.Connection, spec: dict, policy, snapshot: dict, *, armed: bool) -> list[str]:
@@ -292,6 +329,9 @@ def tick_once(conn: sqlite3.Connection, spec: dict, policy, snapshot: dict, *, a
                   ("; ".join(r["summary"] or "" for r in res.receipts if not r["ok"]) or "receipts missing"))
         policy.on_resolved(res, conn)
 
+    if is_halted(conn) or note_staleness(conn, snapshot):
+        return []  # receipts above are still settled; nothing new is recorded
+
     if armed and dispatcher.outbox_busy(conn):
         return []  # one batch at a time: decide again once it is resolved, so nothing goes out late
 
@@ -302,7 +342,11 @@ def tick_once(conn: sqlite3.Connection, spec: dict, policy, snapshot: dict, *, a
             batch = dispatcher.build_batch(intent.mission, intent.step, key_tick, intent.actions, spec)
             batch = replace(batch, tick=tick)  # the receipt timeout counts from now, not from key_tick
         except (dispatcher.BatchRejected, ValueError) as exc:
-            alert(conn, tick, f"{intent.mission}:{intent.step}", f"batch rejected locally, not sent: {exc}")
+            ref, message = f"{intent.mission}:{intent.step}", f"batch rejected locally, not sent: {exc}"
+            last = conn.execute("SELECT message FROM decisions WHERE kind = 'alert' AND ref = ? ORDER BY id DESC LIMIT 1",
+                                (ref,)).fetchone()
+            if last is None or last[0] != message:  # the policy proposes it again every tick; say it once
+                alert(conn, tick, ref, message)
             continue
         if not armed:
             log("dry_run", key=batch.key, kinds=[a["kind"] for a in batch.actions])
@@ -315,6 +359,8 @@ def tick_once(conn: sqlite3.Connection, spec: dict, policy, snapshot: dict, *, a
 
 async def send_once(conn: sqlite3.Connection, client: Client) -> str | None:
     """Post the next recorded batch, if any. Returns its key, or None when nothing was posted."""
+    if is_halted(conn):
+        return None
     job = dispatcher.next_to_send(conn)
     if job is None:
         return None
@@ -342,7 +388,7 @@ async def _tick_loop(conn, spec, policy, armed: bool) -> None:
     last_tick = -1
     while True:
         snap = latest_telemetry(conn)
-        if snap is not None and snap["tick"] != last_tick:
+        if snap is not None and (snap["tick"] != last_tick or note_staleness(conn, snap)):
             last_tick = snap["tick"]
             tick_once(conn, spec, policy, snap, armed=armed)
         await asyncio.sleep(POLL_SECONDS)
@@ -406,11 +452,20 @@ async def _quote(argv: list[str]) -> int:
     return 0
 
 
-if __name__ == "__main__":
-    import sys
-    if sys.argv[1:2] == ["quote"]:
-        sys.exit(asyncio.run(_quote(sys.argv[2:])))
+def main(argv: list[str]) -> None:
+    if argv[:1] in (["halt"], ["resume"]):
+        load_env()
+        conn = open_db(os.environ.get("DB_PATH", str(ROOT / "ground_segment.db")))
+        set_halt(conn, argv[0], " ".join(argv[1:]) or argv[0])
+        print(f"{argv[0]} recorded")
+        return
+    if argv[:1] == ["quote"]:
+        sys.exit(asyncio.run(_quote(argv[1:])))
     try:
         asyncio.run(run())
     except KeyboardInterrupt:
         pass
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
