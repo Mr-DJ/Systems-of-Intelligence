@@ -20,6 +20,8 @@ ALLOWED_KINDS = frozenset({"bind_site_autonomy"})
 SAT_PROGRAM = "edge-45218"
 YARD_PROGRAM = "edge-44916"
 REBIND_COOLDOWN_TICKS = 30
+MIN_AGE_TICKS = 40        # never touch an assembly until we have watched it this long (geo_campaign may own it)
+FOREIGN_QUIET_TICKS = 5   # back off while another sender (geo_campaign, a person) has receipts this recent
 POLL_S = 20.0
 STATE_PATH = Path(os.environ.get("GUARDIAN_STATE", "/tmp/ops/guardian_state.json"))
 
@@ -33,7 +35,8 @@ BIND_RE = re.compile(r"bound .*?\((edge-[\w-]+)\) to (asm-[\w-]+)")
 
 
 def initial_state() -> dict:
-    return {"cursor": 0, "bindings": dict(SEED_BINDINGS), "last_attempt": {}}
+    return {"cursor": 0, "bindings": dict(SEED_BINDINGS), "last_attempt": {}, "first_seen": {},
+            "sent": [], "last_foreign_receipt_tick": None}
 
 
 def target_program(label: str | None) -> str | None:
@@ -46,14 +49,26 @@ def target_program(label: str | None) -> str | None:
     return None  # rockets, stages (H3S-*, H3H-*, Lifter-*) and anything else
 
 
+def is_ours(data: dict, state: dict) -> bool:
+    """A receipt is ours if it carries our idempotency key or is a bind (asm, program) that we sent."""
+    if str(data.get("idempotency_key") or "").startswith("guardian:"):
+        return True
+    m = BIND_RE.search(str(data.get("summary") or ""))
+    return bool(m) and f"{m.group(2)}:{m.group(1)}" in state.get("sent", [])
+
+
 def apply_receipts(packets: list[dict], state: dict) -> list[tuple[str, str]]:
-    """Update state['bindings'] from bind receipts. Returns the (asm, program) pairs seen."""
+    """Update state['bindings'] from bind receipts and remember the latest receipt that wasn't ours.
+    Returns the (asm, program) pairs seen."""
     seen = []
     for p in packets:
         if p.get("kind") != "action_receipt":
             continue
-        summary = str((p.get("data") or {}).get("summary") or "")
-        m = BIND_RE.search(summary)
+        data = p.get("data") or {}
+        if not is_ours(data, state) and p.get("tick") is not None:
+            prev = state.get("last_foreign_receipt_tick")
+            state["last_foreign_receipt_tick"] = p["tick"] if prev is None else max(prev, p["tick"])
+        m = BIND_RE.search(str(data.get("summary") or ""))
         if m:
             prog, asm = m.group(1), m.group(2)
             state["bindings"][asm] = prog
@@ -61,8 +76,9 @@ def apply_receipts(packets: list[dict], state: dict) -> list[tuple[str, str]]:
     return seen
 
 
-def latest_assemblies(packets: list[dict]) -> tuple[dict[str, dict], int | None]:
-    """Most recent view of each assembly across the telemetry pulses, and the latest tick."""
+def latest_assemblies(packets: list[dict], first_seen: dict | None = None) -> tuple[dict[str, dict], int | None]:
+    """Most recent view of each assembly across the telemetry pulses, and the latest tick.
+    Records the first pulse tick each assembly appeared in `first_seen` (if given)."""
     out: dict[str, dict] = {}
     tick = None
     for p in sorted((p for p in packets if p.get("kind") == "telemetry_pulse"),
@@ -71,16 +87,23 @@ def latest_assemblies(packets: list[dict]) -> tuple[dict[str, dict], int | None]
         for a in (p.get("data") or {}).get("assemblies") or []:
             if a.get("assembly_id"):
                 out[a["assembly_id"]] = a
+                if first_seen is not None and p.get("tick") is not None:
+                    first_seen.setdefault(a["assembly_id"], p["tick"])
     return out, tick
 
 
 def decide(packets: list[dict], state: dict, now_tick: int | None = None) -> list[dict]:
     """Pure decision: stream packets + state -> bind actions to send. Mutates state (bindings, last_attempt)."""
+    for k, v in initial_state().items():
+        state.setdefault(k, v)
     apply_receipts(packets, state)
-    assemblies, pulse_tick = latest_assemblies(packets)
+    assemblies, pulse_tick = latest_assemblies(packets, state["first_seen"])
     tick = now_tick if now_tick is not None else pulse_tick
     if tick is None:
         tick = max((p.get("tick") or 0 for p in packets), default=0)
+    foreign = state.get("last_foreign_receipt_tick")
+    if foreign is not None and tick - foreign <= FOREIGN_QUIET_TICKS:
+        return []  # someone else is sending actions; our receipts could be mis-attributed to them
     actions = []
     for asm, a in sorted(assemblies.items()):
         prog = target_program(a.get("label"))
@@ -90,10 +113,15 @@ def decide(packets: list[dict], state: dict, now_tick: int | None = None) -> lis
             continue
         if state["bindings"].get(asm) == prog:
             continue
+        first = state["first_seen"].get(asm)
+        if first is None or tick - first < MIN_AGE_TICKS:
+            continue
         last = state["last_attempt"].get(asm)
         if last is not None and tick - last < REBIND_COOLDOWN_TICKS:
             continue
         state["last_attempt"][asm] = tick
+        if f"{asm}:{prog}" not in state["sent"]:
+            state["sent"].append(f"{asm}:{prog}")
         actions.append({"kind": "bind_site_autonomy", "assembly_id": asm, "program_id": prog, "_tick": tick})
     return actions
 

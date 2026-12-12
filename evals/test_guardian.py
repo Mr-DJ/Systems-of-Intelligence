@@ -17,9 +17,15 @@ def receipt(tick, summary):
     return {"kind": "action_receipt", "tick": tick, "seq": 10_000 + tick, "data": {"summary": summary}}
 
 
+def aged(*assemblies, tick=0):
+    """A pulse 100 ticks earlier so the assemblies are past MIN_AGE_TICKS."""
+    return pulse(tick, *assemblies, seq=1)
+
+
 def test_new_geosat_gets_bound():
     state = g.initial_state()
-    acts = g.decide([pulse(100, asm("asm-50001", "GeoSat-9"))], state)
+    sat = asm("asm-50001", "GeoSat-9")
+    acts = g.decide([aged(sat), pulse(100, sat)], state)
     assert [(a["assembly_id"], a["program_id"]) for a in acts] == [("asm-50001", "edge-45218")]
     body = g.build_request(acts[0])
     assert body == {"actions": [{"kind": "bind_site_autonomy", "assembly_id": "asm-50001",
@@ -29,7 +35,8 @@ def test_new_geosat_gets_bound():
 
 def test_powersat_and_yard_targets():
     state = g.initial_state()
-    acts = g.decide([pulse(5, asm("asm-1", "PowerSat-A"), asm("asm-2", "GeoYard-2"))], state)
+    a, b = asm("asm-1", "PowerSat-A"), asm("asm-2", "GeoYard-2")
+    acts = g.decide([aged(a, b), pulse(100, a, b)], state)
     assert {(a["assembly_id"], a["program_id"]) for a in acts} == {("asm-1", "edge-45218"), ("asm-2", "edge-44916")}
 
 
@@ -62,15 +69,18 @@ def test_rebind_after_old_program_bound():
     state = g.initial_state()
     pk = [receipt(200, "bound Edge Site Autonomy 'site_power_beam_v1' (edge-42049) to asm-43464 "
                        "(0-lag local control active)"),
-          pulse(201, asm("asm-43464", "GeoSat-1"))]
-    acts = g.decide(pk, state)
+          aged(asm("asm-43464", "GeoSat-1")), pulse(201, asm("asm-43464", "GeoSat-1"))]
+    # that receipt came from another sender, so we back off for FOREIGN_QUIET_TICKS first
+    assert g.decide(pk, state) == []
+    assert state["bindings"]["asm-43464"] == "edge-42049"
+    acts = g.decide([pulse(206, asm("asm-43464", "GeoSat-1"))], state)
     assert [(a["assembly_id"], a["program_id"]) for a in acts] == [("asm-43464", "edge-45218")]
 
 
 def test_cooldown_30_ticks():
     state = g.initial_state()
     sat = asm("asm-50003", "GeoSat-11")
-    assert len(g.decide([pulse(100, sat)], state)) == 1
+    assert len(g.decide([aged(sat), pulse(100, sat)], state)) == 1
     assert g.decide([pulse(110, sat)], state) == []
     assert g.decide([pulse(129, sat)], state) == []
     assert len(g.decide([pulse(130, sat)], state)) == 1
@@ -80,7 +90,8 @@ def test_allowlist_enforced():
     assert g.ALLOWED_KINDS == {"bind_site_autonomy"}
     with pytest.raises(AssertionError):
         g.build_request({"kind": "launch_transit", "assembly_id": "asm-1", "_tick": 1})
-    acts = g.decide([pulse(100, asm("asm-1", "GeoSat-1"), asm("asm-2", "GeoYard-9"))], g.initial_state())
+    a, b = asm("asm-1", "GeoSat-1"), asm("asm-2", "GeoYard-9")
+    acts = g.decide([aged(a, b), pulse(100, a, b)], g.initial_state())
     assert acts and all(a["kind"] in g.ALLOWED_KINDS for a in acts)
 
 
@@ -88,3 +99,34 @@ def test_no_forbidden_endpoints_in_source():
     src = open(g.__file__).read()
     assert "/v1/company/state" not in src
     assert "compact=0" not in src
+
+
+def test_new_assembly_waits_min_age():
+    state = g.initial_state()
+    sat = asm("asm-50010", "GeoSat-20")
+    assert g.decide([pulse(100, sat)], state) == []          # first seen at 100
+    assert state["first_seen"]["asm-50010"] == 100
+    assert g.decide([pulse(139, sat)], state) == []          # 39 ticks: still too young
+    acts = g.decide([pulse(140, sat)], state)                # 40 ticks: act
+    assert [a["assembly_id"] for a in acts] == ["asm-50010"]
+
+
+def test_backs_off_while_other_sender_active():
+    state = g.initial_state()
+    sat = asm("asm-50011", "GeoSat-21")
+    other = receipt(98, "deployed 'GeoSat-22' at geo_ring")
+    assert g.decide([aged(sat), other, pulse(100, sat)], state) == []   # foreign receipt 2 ticks ago
+    assert g.decide([pulse(103, sat)], state) == []                     # 5 ticks: still quiet window
+    assert len(g.decide([pulse(104, sat)], state)) == 1                 # 6 ticks: go
+
+
+def test_own_bind_receipt_does_not_cause_backoff():
+    state = g.initial_state()
+    sat = asm("asm-50012", "GeoSat-23")
+    assert len(g.decide([aged(sat), pulse(100, sat)], state)) == 1
+    mine = receipt(101, "bound Edge Site Autonomy 'site_power_beam_v4' (edge-45218) to asm-50012 "
+                        "(0-lag local control active)")
+    other = asm("asm-50013", "GeoSat-24")
+    acts = g.decide([aged(other), mine, pulse(102, sat, other)], state)
+    assert state["last_foreign_receipt_tick"] is None
+    assert [a["assembly_id"] for a in acts] == ["asm-50013"]
