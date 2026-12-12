@@ -156,7 +156,7 @@ def test_the_fuel_batch_reaches_the_mock_once_and_with_no_receipt_from_the_mock_
     run_async(go())
 
 
-def test_with_receipts_in_the_stream_the_mission_fuels_launches_and_then_waits_for_an_assembly_the_mock_never_lists(e2e):
+def test_with_receipts_in_the_stream_the_mission_fuels_and_the_launch_is_no_go_without_the_vehicle_in_telemetry(e2e):
     srv, conn = e2e
 
     async def go():
@@ -169,22 +169,18 @@ def test_with_receipts_in_the_stream_the_mission_fuels_launches_and_then_waits_f
             await until(lambda: state(conn) == "AWAITING_WEATHER", what="AWAITING_WEATHER")
             assert sent(conn)[0][3] == "done"
 
+            # The launch commit criteria (#92) need the vehicle on the pad in telemetry. Mock pulses always
+            # have assemblies == [], so an approved launch is NO-GO: nothing is posted and a person is told why.
             missions.approve(conn, "m1", "launch")
-            await after_send(srv, conn, "launch")
-            receipt(srv, "Launched asm-1 -> leo_return (azimuth 90.0 deg, transit tr-1)", created_id="tr-1")
-            await until(lambda: state(conn) == "LAUNCHED", what="LAUNCHED")
-            m = missions.load(conn, "m1")
-            assert m.data["transit_id"] == "tr-1"
-            # Where it stops: mock pulses always have assemblies == [], so asm-1 is never seen in transit
-            # or at leo_return; after MISSING_ASSEMBLY_TICKS the mission would go to HOLD.
+            await until(lambda: missions.load(conn, "m1").data.get("no_go_reported"), what="the NO-GO report")
             t = srv.world.tick
             await until(lambda: srv.world.tick >= t + 5, what="5 more ticks")
-            assert state(conn) == "LAUNCHED"
-        launch = srv.world.actions[1]["actions"]
-        assert launch == [{"kind": "launch_transit", "assembly_id": "asm-1", "destination_node": "leo_return",
-                           "launch_azimuth_deg": 90.0}]
-        assert len(posted_keys(srv)) == len(set(posted_keys(srv))) == 2
-    run_async(go())
+            m = missions.load(conn, "m1")
+            assert m.state == "AWAITING_WEATHER"
+            assert any("not in telemetry" in r for r in m.data["no_go_reported"])
+        assert [b["actions"][0]["kind"] for b in srv.world.actions] == ["spot_trade"]  # the fuel batch only
+
+    asyncio.run(go())
 
 
 # ---------------------------------------------------------------- 4. restart mid-mission
