@@ -109,7 +109,7 @@ def run_to_receipt(db, spec, stream, ok):
     policy = daemon.DirectivePolicy(spec)
     daemon.tick_once(db, spec, policy, RICH, armed=True)
     dispatcher.mark_sent(db, dispatcher.next_to_send(db)["key"], 200, {"queued": 1})
-    stream.receipt(11, ok=ok, summary="sold 5 t lox" if ok else "no lox in inventory")
+    stream.receipt(11, ok=ok, summary="order cancelled" if ok else "no such order")
     daemon.tick_once(db, spec, policy, {**RICH, "tick": 11}, armed=True)
     return d
 
