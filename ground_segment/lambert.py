@@ -1,5 +1,9 @@
 """Single-revolution Lambert solver (universal variables, bisection on z).
 
+WARNING: Earth-system transfer dv (`_earth_system`) is unvalidated against the server. On 2026-12-12 a
+leo_equatorial->geo_ring leg rated 3,990 m/s here was priced at ~5.6 km/s by the server (refused, tof_hours
+6.40). Probe the server with a free refused `launch_transit` before planning an orbital leg from these numbers.
+
 Used to pick explicit `tof_hours` for `launch_transit` between orbital/body
 nodes. The server validates and executes *your* transfer time; it will not
 search windows for you.
@@ -202,6 +206,9 @@ def evaluate_transfer(eph: "astro.Ephemeris", from_node: str, to_node: str, depa
                       tof_hours: float, prograde: bool | None = None) -> Transfer:
     """Cheapest of the prograde / retrograde single-rev solutions for this (depart, tof).
 
+    WARNING: Earth-system dv is unvalidated against the server; it under-read a real leo_equatorial->geo_ring
+    leg by ~1.6 km/s (2026-12-12).
+
     `prograde` True/False evaluates only that way round (the `cross(r1, r2).z` convention of `lambert`)."""
     t0 = depart_tick * SIM_HOURS_PER_TICK
     t1 = t0 + tof_hours
@@ -225,6 +232,8 @@ def evaluate_transfer(eph: "astro.Ephemeris", from_node: str, to_node: str, depa
 
 
 def _earth_system(eph, a, b, t0, t1, tof_s, prograde):
+    """WARNING: unvalidated against the server; under-read a real leo_equatorial->geo_ring leg by ~1.6 km/s
+    (2026-12-12)."""
     mu = astro.MU_KM3["earth"]
     (e0, ev0), (e1, ev1) = eph.parent_state("earth", t0), eph.parent_state("earth", t1)
     ra, va = eph.helio_state(a, t0)
@@ -344,8 +353,11 @@ def mission_windows(eph: "astro.Ephemeris", from_node: str, to_node: str, start_
                     max_tof_hours: float | None = None) -> list[Window]:
     """Cheapest departure windows in [start_tick, start_tick + n_ticks) at 1-tick resolution, cheapest first.
 
+    WARNING: Earth-system dv is unvalidated against the server; it under-read a real leo_equatorial->geo_ring
+    leg by ~1.6 km/s (2026-12-12).
+
     Pure: no network. `tof_hours` is rounded to 0.01 h and every dv is re-evaluated at the rounded value, so the
-    numbers describe exactly what a `launch_transit` with that tof_hours would be costed at."""
+    numbers are this model's costing at that tof_hours (not yet the server's, see the warning above)."""
     if n_ticks <= 0:
         raise ValueError("n_ticks must be positive")
     rows = []
