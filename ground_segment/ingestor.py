@@ -36,7 +36,28 @@ def open_db(path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=5000;")  # daemon/strategist read while we write
     conn.executescript((Path(__file__).parent / "schema.sql").read_text())
+    migrate(conn)
     return conn
+
+
+# Columns added after a table first shipped. CREATE TABLE IF NOT EXISTS doesn't touch existing DBs, so add
+# them in place. Add-only, idempotent and safe while other processes have the DB open.
+ADDED_COLUMNS = {
+    "actions_sent": [("sent_tick", "INTEGER"), ("stream_epoch", "INTEGER")],
+}
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    for table, cols in ADDED_COLUMNS.items():
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in cols:
+            if name not in have:
+                try:
+                    with conn:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                except sqlite3.OperationalError as exc:  # another process added it first
+                    if "duplicate column" not in str(exc):
+                        raise
 
 
 def persist_packet(conn: sqlite3.Connection, epoch: int, pkt: dict) -> int:

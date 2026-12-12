@@ -47,6 +47,7 @@ CREATE INDEX IF NOT EXISTS idx_receipts_seq ON action_receipts (seq);
 -- Every batch the daemon sends. HTTP 200 only means queued. after_seq = stream cursor when sent.
 CREATE TABLE IF NOT EXISTS actions_sent (
     idempotency_key TEXT PRIMARY KEY, mission TEXT, step TEXT, tick INTEGER, after_seq INTEGER,
+    sent_tick INTEGER, stream_epoch INTEGER,  -- stream tick and epoch when first POSTed (receipt matching)
     n_actions INTEGER NOT NULL, actions_json TEXT NOT NULL, http_status INTEGER, response_json TEXT,
     sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, outcome TEXT  -- NULL | done | failed | timeout
 );
