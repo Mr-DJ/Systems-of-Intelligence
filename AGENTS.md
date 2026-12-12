@@ -28,6 +28,14 @@ Matt Pocock's skills are installed under `.agents/skills/` (see
 `skills-lock.json`). They are documented but **not yet exercised**; do not
 invoke them unless the team explicitly asks.
 
+## Guards
+
+Direct commits and pushes to `main` are blocked by the hooks in `.githooks/`.
+Enable them with `make hooks` (`make setup` does it). Server-side branch
+protection requires GitHub Pro for private repositories, so these local hooks
+are the enforceable free option. Override only for an emergency:
+`ALLOW_MAIN_COMMIT=1` / `ALLOW_MAIN_PUSH=1`.
+
 ## Ground rules
 
 - Never commit `.env`, tokens, credentials, or local `*.db` files.
