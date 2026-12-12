@@ -354,3 +354,21 @@ def test_an_execution_receipt_is_not_handed_to_a_later_batch(db, spec, stream):
     stream.receipt(14, summary="refueled asm-1 at leo: onboard now 5.00t total")   # batch a's execution receipt
     assert [(r.mission, r.outcome) for r in d.reconcile(db, 14)] == [("a", "done")]
     assert d.reconcile(db, 15) == []                                              # batch b still waits for its own
+
+
+def test_an_answer_that_arrives_after_the_batch_was_given_up_does_not_reopen_it(db, spec):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    assert [r.outcome for r in d.reconcile(db, 10 + d.STALE_TICKS)] == ["timeout"]
+    d.mark_sent(db, "m:fuel:10", 200, {"queued": 1})          # the POST was still in flight
+    assert db.execute("SELECT http_status, outcome FROM actions_sent").fetchone()[:] == (None, "timeout")
+
+
+def test_two_binds_of_one_program_each_take_the_receipt_naming_their_own_assembly():
+    spec = {"actions": {"bind_site_autonomy": {"required": ["assembly_id", "program_id"],
+                                               "fields": {"assembly_id": "string", "program_id": "string"}}}, "enums": {}}
+    bind_a = {"kind": "bind_site_autonomy", "assembly_id": "asm-1", "program_id": "edge-9"}
+    bind_b = {**bind_a, "assembly_id": "asm-2"}
+    assert d.validate_action(bind_a, spec) == []
+    for_b = {"ok": True, "queued": False, "summary": "bound Edge Site Autonomy 'fdir' (edge-9) to asm-2"}
+    assert d._fits(bind_b, for_b) and not d._fits(bind_a, for_b)

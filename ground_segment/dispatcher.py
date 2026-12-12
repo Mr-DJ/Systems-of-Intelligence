@@ -236,8 +236,9 @@ def mark_sent(conn: sqlite3.Connection, key: str, http_status: int, response) ->
         response = str(response)[:3000]
     stored = json.dumps({"sent_tick": stream_tick(conn), "response": response}, default=str)
     with conn:
-        conn.execute("UPDATE actions_sent SET http_status = ?, response_json = ?, outcome = ? WHERE idempotency_key = ?",
-                     (http_status, stored, outcome, key))
+        # Only an open batch: an answer that lands after reconcile gave the batch up must not reopen it.
+        conn.execute("UPDATE actions_sent SET http_status = ?, response_json = ?, outcome = ? "
+                     "WHERE idempotency_key = ? AND outcome IS NULL", (http_status, stored, outcome, key))
 
 
 def _stored(response_json: str | None) -> dict:
@@ -265,8 +266,8 @@ def _wording(action: dict) -> str | None:
         return rf"\brefuel\w*\b.*{what}"
     if kind == "deploy_kit" and (what := any_of("kit_id", "label")):
         return rf"\bdeployed\b.*{what}"
-    if kind in ("bind_flight_software", "bind_site_autonomy") and (what := any_of("program_id", "assembly_id")):
-        return rf"\bbound\b.*{what}"
+    if kind in ("bind_flight_software", "bind_site_autonomy") and (what := any_of("assembly_id")):
+        return rf"\bbound\b.*{what}"  # the assembly, not the program: one program is bound to many assemblies
     return None
 
 
