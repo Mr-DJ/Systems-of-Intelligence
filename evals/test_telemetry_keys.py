@@ -80,7 +80,7 @@ def unknown(keys: set[str], entry: str, allowed: frozenset = SAFE_STEP_KEYS) -> 
 
 
 PROGRAMS = sorted(p.name for p in FLIGHT_SW.glob("*.py"))
-BROKEN_ON_LIVE = {"ascent_v1.py", "ascent_v2.py", "ascent_v3.py", "ascent_h3s_v1.py"}  # tick ~2910
+BROKEN_ON_LIVE: set[str] = set()  # the 4 ascent programs were fixed by #77 (body_mu fallback)
 
 
 def _case(name):
