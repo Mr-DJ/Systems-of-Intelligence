@@ -13,7 +13,9 @@ even though the cookbook skeleton uses them. For the same reason only the spec's
 accepted for maths (`sqrt(x)`, not `math.sqrt(x)`); `math.pi`, `math.e`, `math.tau` stay allowed.
 """
 import ast
+import io
 import sys
+import tokenize
 from pathlib import Path
 
 FORBIDDEN_NODES = (ast.Lambda, ast.ClassDef, ast.Try, ast.With, ast.Global, ast.Nonlocal,
@@ -60,6 +62,12 @@ def lint_vm_report(path: Path, entry: str) -> tuple[list[str], list[str]]:
     if size > MAX_BYTES:
         errs.append(f"Source is {size} B; the limit is {MAX_BYTES} B")
     tree = ast.parse(src, filename=str(path))
+    # The live server's compiler has no triple-quoted strings: a module docstring came back as
+    # "compile error: line 1: unterminated string literal" (issue #54). Use # comments instead.
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.type == tokenize.STRING and tok.string.lstrip("rRbBuUfF")[:3] in ('"""', "'''"):
+            errs.append(f"Line {tok.start[0]}: triple-quoted string (docstring) - the live VM rejects it with "
+                        "'unterminated string literal'; use # comments")
 
     entry_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == entry), None)
     if entry_fn is None:

@@ -1,14 +1,12 @@
-"""Off-Earth site autonomy controller (Python-subset VM, step_site).
-
-Lint:    python3 tools/lint_vm.py flight_sw/site_autonomy_v1.py step_site
-Upload:  upload_site_autonomy {"name":"site_v1","source":...}
-
-Bound to every off-Earth mining/refining/fabrication/relay assembly. Runs once
-per tick at zero light-time lag, so it must survive 14-day lunar nights, CME
-storms and LH2 boil-off on its own. This is a conservative starting point from
-spacerace-docs/COOKBOOK_site-autonomy-fdir.md; qualify it on the $750 HITL
-autonomy stand after local scenario tests.
-"""
+# Off-Earth site autonomy controller (Python-subset VM, step_site).
+#
+# Lint:    python3 tools/lint_vm.py flight_sw/site_autonomy_v1.py step_site
+# Upload:  upload_site_autonomy {"name":"site_v1","source":...}
+#
+# Bound to every off-Earth mining/refining/fabrication/relay assembly. Runs once per tick at zero light-time lag,
+# so it must survive 14-day lunar nights, CME storms and LH2 boil-off on its own. A conservative starting point;
+# issue #72 lists what it still lacks next to the organizers' cookbook (debris evasion, latch-up, thermal bands).
+# No docstring here on purpose: the live server's compiler rejects triple-quoted strings.
 
 
 def step_site(telem, mem):
@@ -41,14 +39,18 @@ def step_site(telem, mem):
         cmd["cryocooler_kw"] = 20.0
         cmd["purge_valve_open"] = False
 
-    # Radiation: park the site during a flare / incoming CME.
+    # Radiation: park the site during a flare / incoming CME. cme_eta_ticks is -1.0 when nothing is inbound, so
+    # only a value from 0 up counts. `enabled` is sent on every tick: False latches on the server, and without
+    # an explicit True the site would stay off after the flare.
     flare = telem.get("flare_active", False)
-    eta = telem.get("cme_eta_ticks", 999)
+    eta = telem.get("cme_eta_ticks", -1.0)
     if eta == None:
-        eta = 999
-    if flare == True or eta < 2:
+        eta = -1.0
+    if flare == True or (eta >= 0.0 and eta < 2.0):
         cmd["duty_cycle"] = 0.0
         cmd["enabled"] = False
+    else:
+        cmd["enabled"] = True
 
     # Dust: sweep the arrays when the coat builds up.
     dust = telem.get("solar_dust_coat", 0.0)
