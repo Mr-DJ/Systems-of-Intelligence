@@ -24,6 +24,7 @@ Each person owning their files means no merge conflicts. To change someone else'
 - **Every change goes through a PR. The Evaluator approves before merging.** The one exception is an emergency fix during a live problem: merge it, then the Evaluator reviews afterwards.
 - **Secrets only go in `.env`.** Never put tokens in code, commits, Discord screenshots or logs.
 - **Paid actions need a second person.** Before any test-stand run ($2,000 flight / $750 site), real launch, or `draw_credit`, post in the team channel. The Evaluator or one other dev must reply "go".
+- **One sender per company while `CONTROL_ARMED=1`.** Action receipts carry no idempotency key, so the daemon matches them by order and wording. While the daemon is armed, nobody sends actions any other way: no web console actions, no MCP `submit_actions`, no second daemon. To act by hand, disarm the daemon first.
 - **Shared contract.** Everyone reads and writes through the SQLite DB (`ground_segment.db`, tables in `schema.sql`). Dev 1 owns the schema; ask before adding tables.
 
 ---

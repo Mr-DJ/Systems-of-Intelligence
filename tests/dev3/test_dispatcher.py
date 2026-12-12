@@ -239,11 +239,13 @@ def test_an_unsent_batch_that_got_too_old_is_dropped_and_never_sent(db, spec):
     assert res.outcome == "stale" and d.next_to_send(db) is None
 
 
-def test_a_batch_that_was_already_attempted_is_not_dropped_as_stale(db, spec):
-    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
-    d.next_to_send(db)                       # it may have reached the server: keep resending the same key
-    assert d.reconcile(db, 500) == []
-    assert d.next_to_send(db)["key"] == "m:fuel:10"
+def test_a_batch_whose_send_keeps_failing_is_given_up_as_unknown_not_sent_late(db, spec):
+    d.enqueue(db, d.build_batch("m", "launch", 10, [BUY], spec))
+    d.next_to_send(db)                       # attempted: it may have reached the server
+    assert d.reconcile(db, 10 + d.STALE_TICKS - 1) == []
+    assert d.next_to_send(db)["key"] == "m:launch:10"            # still retried under the same key
+    (res,) = d.reconcile(db, 10 + d.STALE_TICKS)
+    assert res.outcome == "timeout" and d.next_to_send(db) is None
 
 
 def test_after_a_timeout_nothing_is_sent_until_late_receipts_can_no_longer_arrive(db, spec, stream):
@@ -319,3 +321,36 @@ def test_a_receipt_older_than_the_send_is_not_counted_when_the_ingestor_lags(db,
     d.mark_sent(db, "m:fuel:20", 200, {"queued": 1})
     stream.receipt(19, summary="someone else's, written late")
     assert d.reconcile(db, 21) == []
+
+
+def test_a_batch_waiting_for_a_comms_pass_does_not_hold_up_the_next_one(db, spec, stream):
+    stream.pulse(10)
+    d.enqueue(db, d.build_batch("a", "deploy", 10, [REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "a:deploy:10", 200, {"queued": 1})
+    stream.receipt(11, summary="QUEUED FOR PASS (qcmd-1)", created_id="qcmd-1", command_id="qcmd-1", execute_tick=400)
+    assert d.reconcile(db, 11) == [] and d.outbox_busy(db) is False
+    d.enqueue(db, d.build_batch("b", "fuel", 12, [BUY], spec))
+    stream.pulse(12)
+    assert d.next_to_send(db)["key"] == "b:fuel:12"
+    d.mark_sent(db, "b:fuel:12", 200, {"queued": 1})
+    stream.receipt(13)
+    assert [(r.mission, r.outcome) for r in d.reconcile(db, 13)] == [("b", "done")]
+    stream.receipt(400, summary="refueled asm-1 at leo: onboard now 5.00t total", created_id=None)
+    assert [(r.mission, r.outcome) for r in d.reconcile(db, 400)] == [("a", "done")]
+
+
+def test_an_execution_receipt_is_not_handed_to_a_later_batch(db, spec, stream):
+    stream.pulse(10)
+    d.enqueue(db, d.build_batch("a", "deploy", 10, [REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "a:deploy:10", 200, {"queued": 1})
+    stream.receipt(11, summary="QUEUED FOR PASS (qcmd-1)", created_id="qcmd-1", command_id="qcmd-1", execute_tick=14)
+    d.reconcile(db, 11)
+    stream.pulse(12)
+    d.enqueue(db, d.build_batch("b", "top-up", 12, [REFUEL], spec))   # same wording as batch a's action
+    d.next_to_send(db)
+    d.mark_sent(db, "b:top-up:12", 200, {"queued": 1})
+    stream.receipt(14, summary="refueled asm-1 at leo: onboard now 5.00t total")   # batch a's execution receipt
+    assert [(r.mission, r.outcome) for r in d.reconcile(db, 14)] == [("a", "done")]
+    assert d.reconcile(db, 15) == []                                              # batch b still waits for its own

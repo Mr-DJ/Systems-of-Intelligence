@@ -20,6 +20,7 @@ Mission data (JSON):
   buy         {"lox": t, ...}                                 tonnes bought first (default: same as fuel)
   program_id  flight program bound for ascent before launch   optional
   kits        ["kit-..."]                                     carried on the launch, optional
+  tof_hours, transfer_mode                                    passed to launch_transit when set
   deploy_kit, deploy_label, site_program                      unpack a kit on arrival, then bind autonomy
   cash_floor  minimum cash to keep                            default CASH_FLOOR
 
@@ -105,6 +106,10 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
                       "destination_node": d["destination_node"], "launch_azimuth_deg": float(d["launch_azimuth_deg"])}
             if d.get("kits"):
                 launch["kits"] = list(d["kits"])
+            if d.get("tof_hours") is not None:  # required by the server for orbital and inter-body transfers
+                launch["tof_hours"] = float(d["tof_hours"])
+            if d.get("transfer_mode"):
+                launch["transfer_mode"] = d["transfer_mode"]
             return Step("launch", [launch])
     elif m.state == "ARRIVED" and d.get("deploy_kit"):
         if not d.get("kit_deployed"):

@@ -368,3 +368,8 @@ def test_a_weather_scrub_delays_the_launch_until_a_clear_pulse(db, stream, missi
     assert g.tick(10, home_weather={"clearance": "scrub"}) == []
     assert g.tick(11, home_weather={"clearance": "caution"}) == []
     assert g.tick(12, home_weather=CLEAR) == ["m1:launch:12"]
+
+
+def test_a_transfer_time_is_passed_to_the_launch_when_the_mission_has_one():
+    step = next_step(mission("AWAITING_WEATHER", approved=["launch"], tof_hours=120, transfer_mode="hohmann"), snap())
+    assert step.actions[0]["tof_hours"] == 120.0 and step.actions[0]["transfer_mode"] == "hohmann"

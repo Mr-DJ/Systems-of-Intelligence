@@ -187,13 +187,19 @@ def stream_tick(conn: sqlite3.Connection) -> int | None:
     return row[0] if row else None
 
 
+# A sent batch that still holds the outbox. One whose actions were all acknowledged and that only waits
+# for a comms pass ("accepted") does not: its execution receipts are matched later, by tick and order.
+_HOLDS_OUTBOX = ("http_status = 200 AND outcome IS NULL "
+                 "AND COALESCE(json_extract(response_json, '$.accepted'), 0) = 0")
+
+
 def next_to_send(conn: sqlite3.Connection) -> dict | None:
     """The oldest unsent batch, or None while an earlier batch still waits for its receipts.
 
     Also None for QUARANTINE_TICKS after a timeout: the timed-out batch may still have run, and its
     late receipts must not fall into the next batch's window.
     """
-    if conn.execute("SELECT 1 FROM actions_sent WHERE http_status = 200 AND outcome IS NULL").fetchone():
+    if conn.execute(f"SELECT 1 FROM actions_sent WHERE {_HOLDS_OUTBOX}").fetchone():
         return None
     timed_out = conn.execute("SELECT response_json FROM actions_sent WHERE outcome = 'timeout' "
                              "ORDER BY rowid DESC LIMIT 1").fetchone()
@@ -226,7 +232,9 @@ def mark_sent(conn: sqlite3.Connection, key: str, http_status: int, response) ->
         queued = response.get("queued")
         if row and isinstance(queued, int) and queued != row[0]:
             outcome = "failed"  # the server did not queue the whole batch: do not wait for receipts
-    stored = json.dumps({"sent_tick": stream_tick(conn), "response": response}, default=str)[:4000]
+    if len(json.dumps(response, default=str)) > 3000:  # keep response_json valid JSON whatever comes back
+        response = str(response)[:3000]
+    stored = json.dumps({"sent_tick": stream_tick(conn), "response": response}, default=str)
     with conn:
         conn.execute("UPDATE actions_sent SET http_status = ?, response_json = ?, outcome = ? WHERE idempotency_key = ?",
                      (http_status, stored, outcome, key))
@@ -271,13 +279,14 @@ def _fits(action: dict, receipt: dict) -> bool:
     return wording is None or re.search(wording, receipt["summary"] or "", re.IGNORECASE) is not None
 
 
-def match_receipts(actions: list[dict], receipts: list[dict], last_first_tick: int) -> list[dict]:
+def match_receipts(actions: list[dict], receipts: list[dict], last_first_tick: int,
+                   used: set | None = None) -> list[dict]:
     """Pair actions with receipts, in order. `receipts` are in stream order, after the batch was sent.
 
     Returns one entry per action matched so far. An entry with "pending": True was queued for a comms
     pass and its execution receipt (same order, tick == execute_tick, no command id) has not arrived.
     """
-    used, out = set(), []
+    used, out = set() if used is None else used, []  # `used`: receipt seqs already owned by other batches
     for r in receipts:
         if len(out) == len(actions):
             break
@@ -300,8 +309,10 @@ def match_receipts(actions: list[dict], receipts: list[dict], last_first_tick: i
 
 
 def outbox_busy(conn: sqlite3.Connection) -> bool:
-    """True while any recorded batch is unresolved. New decisions wait, so none goes out late."""
-    return conn.execute("SELECT 1 FROM actions_sent WHERE outcome IS NULL").fetchone() is not None
+    """True while a recorded batch is unsent or waits for its first receipts. New decisions wait, so
+    none goes out late. A batch that is only waiting for a comms pass does not count."""
+    return conn.execute("SELECT 1 FROM actions_sent WHERE outcome IS NULL AND (http_status IS NULL OR "
+                        "COALESCE(json_extract(response_json, '$.accepted'), 0) = 0)").fetchone() is not None
 
 
 def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = RECEIPT_TIMEOUT_TICKS) -> list[Resolved]:
@@ -316,7 +327,20 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
         with conn:
             conn.execute("UPDATE actions_sent SET outcome = 'stale' WHERE idempotency_key = ?", (key,))
         resolved.append(Resolved(key, mission, step, "stale", ()))
+    # A batch whose POST kept failing may have reached the server on one of the attempts. Sending it
+    # much later would act on old conditions, so stop and report it as unknown.
+    for key, mission, step in conn.execute(
+            "SELECT idempotency_key, mission, step FROM actions_sent WHERE http_status IS NULL AND outcome IS NULL "
+            "AND after_seq IS NOT NULL AND ? - tick >= ? ORDER BY rowid", (current_tick, STALE_TICKS)).fetchall():
+        with conn:
+            conn.execute("UPDATE actions_sent SET outcome = 'timeout', response_json = ? WHERE idempotency_key = ?",
+                         (json.dumps({"timeout_tick": current_tick, "never_answered": True}), key))
+        resolved.append(Resolved(key, mission, step, "timeout", ()))
     epoch = _stream_cursor(conn)[0]
+    # Receipts already owned by a closed batch (an execution receipt can arrive long after later batches were sent).
+    used = {seq for (stored_json,) in conn.execute(
+        "SELECT response_json FROM actions_sent WHERE outcome IS NOT NULL ORDER BY rowid DESC LIMIT 200")
+        for seq in _stored(stored_json).get("receipt_seqs", [])}
     rows = conn.execute(
         "SELECT idempotency_key, mission, step, tick, after_seq, actions_json, response_json FROM actions_sent "
         "WHERE http_status = 200 AND outcome IS NULL ORDER BY rowid"
@@ -345,8 +369,12 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
                 "WHERE stream_epoch = ? AND seq > ? AND tick >= ? ORDER BY seq LIMIT 2000",
                 (epoch, after_seq or 0, first_tick))
         ]
-        receipts = match_receipts(actions, candidates, last_first_tick)
+        receipts = match_receipts(actions, candidates, last_first_tick, used)
         waiting = [r for r in receipts if r["pending"]]
+        if len(receipts) == len(actions) and waiting and not stored.get("accepted"):
+            response_json = json.dumps({**_stored(response_json), "accepted": True})  # frees the outbox
+            with conn:
+                conn.execute("UPDATE actions_sent SET response_json = ? WHERE idempotency_key = ?", (response_json, key))
         if len(receipts) == len(actions) and not waiting:
             outcome = "done" if all(r["ok"] for r in receipts) else "failed"
         elif len(receipts) == len(actions):
@@ -358,9 +386,11 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
             outcome = "timeout"
         else:
             continue
-        stored = {**_stored(response_json), "timeout_tick": current_tick} if outcome == "timeout" else None
+        stored = {**_stored(response_json), "receipt_seqs": [r["seq"] for r in receipts]}
+        if outcome == "timeout":
+            stored["timeout_tick"] = current_tick
         with conn:
-            conn.execute("UPDATE actions_sent SET outcome = ?, response_json = COALESCE(?, response_json) "
-                         "WHERE idempotency_key = ?", (outcome, json.dumps(stored) if stored else None, key))
+            conn.execute("UPDATE actions_sent SET outcome = ?, response_json = ? WHERE idempotency_key = ?",
+                         (outcome, json.dumps(stored), key))
         resolved.append(Resolved(key, mission, step, outcome, tuple(receipts)))
     return resolved
