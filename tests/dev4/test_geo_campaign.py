@@ -234,7 +234,7 @@ def test_happy_path_two_kits_exact_actions(tmp_path):
     assert ex[7] == {"kind": "refuel_assembly", "assembly_id": rocket, "lox_tonnes": 866.9, "lch4_tonnes": 143.0,
                      "lh2_tonnes": 60.06}
     assert ex[8:10] == [
-        {"kind": "bind_flight_software", "assembly_id": rocket, "phase": "ascent", "program_id": "gnc-39926"},
+        {"kind": "bind_flight_software", "assembly_id": rocket, "phase": "ascent", "program_id": "gnc-47501"},
         {"kind": "bind_site_autonomy", "assembly_id": rocket, "program_id": "edge-43311"}]
     assert ex[10] == {"kind": "launch_transit", "assembly_id": rocket, "destination_node": "leo_equatorial",
                       "launch_azimuth_deg": 90.0, "kits": [k1, k2]}

@@ -23,7 +23,7 @@ Environment (all optional):
   GEO_CAMPAIGN_LAST_START_TICK     6400       never START a mission (build) after this tick
   GEO_CAMPAIGN_MAX_MISSIONS        3          missions started by this campaign, in total
   GEO_CAMPAIGN_FIRST_MISSION_NO    5          used in labels (GC5-R, GC5-K1, GC5-S1) and keys (geoc5:build:0)
-  GEO_CAMPAIGN_ASCENT_PROGRAM      gnc-39926  bound to the rocket, phase ascent
+  GEO_CAMPAIGN_ASCENT_PROGRAM      gnc-47501  bound to the rocket, phase ascent (ascent_h3h_v2, 182 km perigee target)
   GEO_CAMPAIGN_KEEPALIVE_PROGRAM   edge-43311 step_site bound to the rocket before launch (debris at LEO)
   GEO_CAMPAIGN_SATELLITE_PROGRAM   edge-45218 step_site bound to every deployed satellite (site_power_beam_v4)
   GEO_CAMPAIGN_MAX_PROBE_ROUNDS    6          probe rounds per kit count before one kit is left at the stopover
@@ -118,7 +118,7 @@ class Config:
     last_start_tick: int = 6400
     max_missions: int = 3
     first_mission_no: int = 5
-    ascent_program: str = "gnc-39926"
+    ascent_program: str = "gnc-47501"  # ascent_h3h_v2 (3325baa): live perigees were 145-157 km on gnc-39926
     keepalive_program: str = "edge-43311"
     satellite_program: str = "edge-45218"  # site_power_beam_v4: SEU scrub, storm shed, cold soak (#120)
     max_probe_rounds_full: int = 6
