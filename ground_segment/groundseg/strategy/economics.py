@@ -71,13 +71,6 @@ def marginal_revenue(sector: str, q_ours: float, q_others: float, cap: float, ba
     return p / (1 + k * Q) - q_ours * p * k / (1 + k * Q) ** 2
 
 
-def revenue_maximising_quantity(sector: str, q_others: float, cap: float) -> float:
-    """Argmax_q q*P(q+Qo). With P = p/(1+k(q+Qo)): q* = (1 + k*Qo)/k. Usually far above any feasible output,
-    so in practice revenue is monotonic in our quantity; use marginal_revenue against unit cost instead."""
-    k = 0.65 / cap
-    return (1 + k * q_others) / k
-
-
 # ------------------------------------------------------------------ spot market
 def spot_buy_cost(mid_price_hub: float, tonnes: float, commodity: str) -> float:
     """Cost of buying `tonnes` at an Earth hub: ask (1.07 x hub mid; hub mid already includes the
@@ -88,11 +81,6 @@ def spot_buy_cost(mid_price_hub: float, tonnes: float, commodity: str) -> float:
     if tonnes <= 0:
         return 0.0
     return ask * (math.exp(k * tonnes) - 1) / k
-
-
-def split_trades(tonnes: float, max_per_trade: float = 500.0) -> list[float]:
-    n = max(1, math.ceil(tonnes / max_per_trade))
-    return [tonnes / n] * n
 
 
 def propellant_bill(spot_mid_hub: dict[str, float], propellant: str, total_t: float) -> dict:

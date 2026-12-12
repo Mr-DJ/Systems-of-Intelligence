@@ -11,7 +11,7 @@ DISH_COST = 250_000.0
 
 
 def rank_spaceports(catalog: dict, target_node: str, stage_prop_t: float = 400.0,
-                    propellant: str = "kerolox", usd_per_ms: float | None = None) -> list[dict]:
+                    propellant: str = "methalox", usd_per_ms: float | None = None) -> list[dict]:
     """Score every spaceport for launches to `target_node`.
 
     usd_per_ms converts ascent dv differences into dollars (default: marginal propellant value of a
@@ -27,8 +27,15 @@ def rank_spaceports(catalog: dict, target_node: str, stage_prop_t: float = 400.0
         except ValueError:
             continue
         asc = earth_ascent_dv_estimate(alt, sp["lat_deg"], az.launch_azimuth_deg, inc)
-        hub = hubs.get(sp["id"]) or catalog.get("spot_prices_earth")
-        bill = propellant_bill(hub, propellant, stage_prop_t)["total_usd"] if hub else None
+        hub = hubs.get(sp["id"])
+        if not hub and catalog.get("spot_prices_earth"):
+            # Global Earth prices don't include the regional multiplier; hub prices already do.
+            mult = sp.get("propellant_cost_mult") or 1.0
+            hub = {c: p * mult for c, p in catalog["spot_prices_earth"].items()}
+        try:
+            bill = propellant_bill(hub, propellant, stage_prop_t)["total_usd"] if hub else None
+        except KeyError:  # hub lacks a price for this propellant
+            bill = None
         p_clear = sp.get("base_clear_weather_prob", 0.7)
         rows.append({
             "spaceport_id": sp["id"], "name": sp["name"], "lat_deg": sp["lat_deg"],
@@ -41,8 +48,10 @@ def rank_spaceports(catalog: dict, target_node: str, stage_prop_t: float = 400.0
     if not rows:
         return rows
     best_dv = min(r["ascent_dv_ms"] for r in rows)
-    k = usd_per_ms if usd_per_ms is not None else (min(r["fill_cost_usd"] or 0 for r in rows) * 0.0003 or 30.0)
+    priced = [r["fill_cost_usd"] for r in rows if r["fill_cost_usd"] is not None]
+    k = usd_per_ms if usd_per_ms is not None else (min(priced) * 0.0003 if priced else 30.0)
     for r in rows:
-        r["score_usd"] = round((r["fill_cost_usd"] or 0) + (r["ascent_dv_ms"] - best_dv) * k
-                               + 5_000 * (r["expected_wait_ticks"] or 0))
-    return sorted(rows, key=lambda r: r["score_usd"])
+        # No price data -> unscored and ranked last, never treated as free propellant.
+        r["score_usd"] = None if r["fill_cost_usd"] is None else round(
+            r["fill_cost_usd"] + (r["ascent_dv_ms"] - best_dv) * k + 5_000 * (r["expected_wait_ticks"] or 0))
+    return sorted(rows, key=lambda r: (r["score_usd"] is None, r["score_usd"] or 0))
