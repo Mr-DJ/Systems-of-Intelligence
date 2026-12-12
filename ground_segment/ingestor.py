@@ -32,7 +32,9 @@ def load_env() -> None:
 
 def open_db(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row  # rows index by name and by position
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")  # daemon/strategist read while we write
     conn.executescript((Path(__file__).parent / "schema.sql").read_text())
     return conn
 
@@ -40,6 +42,11 @@ def open_db(path: str) -> sqlite3.Connection:
 def persist_packet(conn: sqlite3.Connection, epoch: int, pkt: dict) -> int:
     seq, tick, kind, data = pkt["seq"], pkt["tick"], pkt["kind"], pkt.get("data", {})
     with conn:  # one transaction: packet + derived rows + cursor
+        prev = conn.execute("SELECT stream_epoch, last_seq FROM stream_cursor WHERE id = 1").fetchone()
+        if prev and prev[0] == epoch and prev[1] and seq > prev[1] + 1:
+            # The server's 16-tick buffer moved past us: record the hole instead of hiding it.
+            conn.execute("INSERT INTO stream_gaps (stream_epoch, from_seq, evicted_before_seq) VALUES (?,?,?)",
+                         (epoch, prev[1], seq))
         conn.execute(
             "INSERT OR IGNORE INTO stream_packets (stream_epoch, seq, tick, kind, payload_json) VALUES (?,?,?,?,?)",
             (epoch, seq, tick, kind, json.dumps(data)),
@@ -53,6 +60,14 @@ def persist_packet(conn: sqlite3.Connection, epoch: int, pkt: dict) -> int:
                      c.get("noise_sigma"), json.dumps(c.get("grades", {})), c.get("terrain_slope_deg"),
                      c.get("boulder_hazard"), c.get("horizon_sun_mask")),
                 )
+        elif kind == "action_receipt":
+            conn.execute(
+                """INSERT OR IGNORE INTO action_receipts (stream_epoch, seq, tick, ok, created_id, summary, command_id,
+                   target_node, execute_tick, payload_json) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (epoch, seq, data.get("tick", tick), None if data.get("ok") is None else int(bool(data["ok"])),
+                 data.get("created_id"), data.get("summary"), data.get("command_id"), data.get("target_node"),
+                 data.get("execute_tick"), json.dumps(data)),
+            )
         elif kind == "flight_playback":
             conn.execute(
                 """INSERT OR REPLACE INTO flight_logs (flight_id, tick, assembly_id, phase, outcome, diagnostic,
@@ -61,10 +76,11 @@ def persist_packet(conn: sqlite3.Connection, epoch: int, pkt: dict) -> int:
                  data.get("outcome", ""), data.get("diagnostic", ""), data.get("achieved_apoapsis_m"),
                  data.get("achieved_periapsis_m"), json.dumps(data)),
             )
-        conn.execute(
-            "INSERT OR REPLACE INTO stream_cursor (id, stream_epoch, last_seq, updated_at) VALUES (1,?,?,CURRENT_TIMESTAMP)",
-            (epoch, seq),
-        )
+        if not prev or prev[0] != epoch or seq > prev[1]:
+            conn.execute(
+                "INSERT OR REPLACE INTO stream_cursor (id, stream_epoch, last_seq, updated_at) VALUES (1,?,?,CURRENT_TIMESTAMP)",
+                (epoch, seq),
+            )
     if kind in ("action_receipt", "event", "flight_playback"):
         print(f"[{kind}] tick={tick} {json.dumps(data)[:240]}")
     return seq

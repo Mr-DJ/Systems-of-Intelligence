@@ -28,3 +28,47 @@ CREATE TABLE IF NOT EXISTS flight_logs (
     outcome TEXT NOT NULL, diagnostic TEXT NOT NULL, achieved_apoapsis_m REAL, achieved_periapsis_m REAL,
     payload_json TEXT NOT NULL
 );
+
+-- Shared tables for Dev 3 (control loop) and Dev 4 (strategy). Dev 1 owns this file: ask before adding tables.
+
+-- Every action_receipt from the stream, flattened (filled by the ingestor in the same transaction as the packet).
+-- Live receipts carry NO idempotency_key: {ok, summary, created_id, tick} and, for store-and-forward,
+-- {command_id, execute_tick, queued_for_pass_tick, target_node}. A queued receipt's created_id is a
+-- qcmd-* command id, NOT an assembly id. Match receipts to a batch by order: the first N receipts with
+-- seq > actions_sent.after_seq.
+CREATE TABLE IF NOT EXISTS action_receipts (
+    stream_epoch INTEGER NOT NULL, seq INTEGER NOT NULL, tick INTEGER NOT NULL,
+    ok INTEGER, created_id TEXT, summary TEXT, command_id TEXT, target_node TEXT, execute_tick INTEGER,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (stream_epoch, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_receipts_seq ON action_receipts (seq);
+
+-- Every batch the daemon sends. HTTP 200 only means queued. after_seq = stream cursor when sent.
+CREATE TABLE IF NOT EXISTS actions_sent (
+    idempotency_key TEXT PRIMARY KEY, mission TEXT, step TEXT, tick INTEGER, after_seq INTEGER,
+    n_actions INTEGER NOT NULL, actions_json TEXT NOT NULL, http_status INTEGER, response_json TEXT,
+    sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, outcome TEXT  -- NULL | done | failed | timeout
+);
+
+-- Mission state machine, so a restarted daemon resumes instead of re-buying.
+CREATE TABLE IF NOT EXISTS missions (
+    mission_id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
+    data_json TEXT NOT NULL DEFAULT '{}', attempts INTEGER NOT NULL DEFAULT 0,
+    updated_tick INTEGER, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Strategist -> daemon: proposals only. The daemon's governor approves or rejects each one.
+CREATE TABLE IF NOT EXISTS directives (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, title TEXT NOT NULL, reasoning TEXT NOT NULL,
+    actions_json TEXT NOT NULL, idempotency_key TEXT UNIQUE,
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending | approved | rejected | executing | done | failed
+    verdict TEXT, created_tick INTEGER, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, finished_at TEXT
+);
+
+-- Plain-English decision log for judges: who decided what, and why.
+CREATE TABLE IF NOT EXISTS decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, tick INTEGER, actor TEXT NOT NULL, kind TEXT NOT NULL,
+    ref TEXT, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_id ON decisions (id DESC);

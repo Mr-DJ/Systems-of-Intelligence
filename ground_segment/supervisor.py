@@ -40,6 +40,11 @@ def status() -> dict:
         pulse = conn.execute("SELECT payload_json FROM stream_packets WHERE kind='telemetry_pulse' "
                              "ORDER BY stream_epoch DESC, seq DESC LIMIT 1").fetchone()
         gaps = conn.execute("SELECT COUNT(*) FROM stream_gaps").fetchone()[0]
+        out["recent_decisions"] = [dict(zip(("tick", "actor", "kind", "message"), d)) for d in conn.execute(
+            "SELECT tick, actor, kind, message FROM decisions ORDER BY id DESC LIMIT 10").fetchall()]
+        out["directives_by_status"] = dict(conn.execute(
+            "SELECT status, COUNT(*) FROM directives GROUP BY status").fetchall())
+        out["receipts_failed"] = conn.execute("SELECT COUNT(*) FROM action_receipts WHERE ok = 0").fetchone()[0]
         flights = conn.execute("SELECT flight_id, phase, outcome, diagnostic FROM flight_logs "
                                "ORDER BY tick DESC LIMIT 5").fetchall()
         conn.close()
@@ -96,8 +101,26 @@ async def keep_running(name: str, fn) -> None:
             backoff = min(30.0, backoff * 2)
 
 
+def single_instance_lock():
+    """Only one supervisor per machine/DB: two recorders on one token would double-send actions."""
+    import fcntl
+    path = Path(db_path()).with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit(f"another supervisor already holds {path}; refusing to start")
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
+
+
 async def main() -> None:
     load_env()
+    _lock = single_instance_lock()  # held for the life of the process
+    from ground_segment.ingestor import open_db
+    open_db(db_path()).close()  # create every table before /status or the services read them
     port = int(os.environ.get("STATUS_PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
