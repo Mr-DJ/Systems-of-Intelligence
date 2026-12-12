@@ -24,10 +24,27 @@ ROOT = Path(__file__).resolve().parent.parent
 STARTED = time.time()
 SERVICES: dict[str, dict] = {}
 SERVICE_ENTRYPOINTS = [("ingestor", "run_ingestor"), ("daemon", "run"), ("strategist", "run")]
+TREND_PULSES = 200  # cash trend window, in telemetry pulses (one per tick)
+# Latest GET /v1/company/whoami ($0, checked live: cash did not move). The only place NEV is published;
+# the free stream's telemetry_pulse has cash and revenue but no NEV.
+WHOAMI: dict = {"fetched_at": None, "error": None, "data": {}}
+WHOAMI_KEYS = ("tick", "net_economic_value", "physical_off_earth_assets_value", "cash_usd",
+               "orbital_compute_revenue_usd", "beamed_power_revenue_usd")
 
 
 def db_path() -> str:
     return os.environ.get("DB_PATH", str(ROOT / "ground_segment.db"))
+
+
+def cash_trend(points: list[tuple[int, float]]) -> dict | None:
+    """$/tick over the recorded pulses. `points` is (tick, cash), any order. Free-stream data only."""
+    pts = sorted((t, c) for t, c in points if t is not None and c is not None)
+    if len(pts) < 2 or pts[-1][0] == pts[0][0]:
+        return None
+    drops = [a[1] - b[1] for a, b in zip(pts, pts[1:]) if b[1] < a[1]]
+    return {"from_tick": pts[0][0], "to_tick": pts[-1][0], "cash_from": pts[0][1], "cash_to": pts[-1][1],
+            "usd_per_tick": round((pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0]), 2),
+            "ticks_with_charge": len(drops), "largest_charge": round(max(drops), 2) if drops else 0.0}
 
 
 def status() -> dict:
@@ -45,6 +62,13 @@ def status() -> dict:
         out["directives_by_status"] = dict(conn.execute(
             "SELECT status, COUNT(*) FROM directives GROUP BY status").fetchall())
         out["receipts_failed"] = conn.execute("SELECT COUNT(*) FROM action_receipts WHERE ok = 0").fetchone()[0]
+        out["receipts_total"] = conn.execute("SELECT COUNT(*) FROM action_receipts").fetchone()[0]
+        out["recent_failed_receipts"] = [dict(zip(("tick", "summary"), r)) for r in conn.execute(
+            "SELECT tick, summary FROM action_receipts WHERE ok = 0 ORDER BY stream_epoch DESC, seq DESC LIMIT 5")]
+        if row:  # current epoch only: a new epoch is a new match, so its cash isn't comparable
+            out["cash_trend"] = cash_trend(conn.execute(
+                "SELECT tick, json_extract(payload_json, '$.cash') FROM stream_packets WHERE kind='telemetry_pulse' "
+                "AND stream_epoch = ? ORDER BY seq DESC LIMIT ?", (row[0], TREND_PULSES)).fetchall())
         flights = conn.execute("SELECT flight_id, phase, outcome, diagnostic FROM flight_logs "
                                "ORDER BY tick DESC LIMIT 5").fetchall()
         conn.close()
@@ -54,10 +78,15 @@ def status() -> dict:
         if pulse:
             p = json.loads(pulse[0])
             out.update(cash=p.get("cash"), credit_debt=p.get("credit_debt"),
+                       orbital_compute_revenue_usd=p.get("orbital_compute_revenue_usd"),
+                       beamed_power_revenue_usd=p.get("beamed_power_revenue_usd"),
                        home_weather=(p.get("home_weather") or {}).get("clearance"),
                        assemblies=len(p.get("assemblies", [])))
     except Exception as exc:  # DB not created yet, or locked briefly
         out["db_error"] = repr(exc)
+    who_age = round(time.time() - WHOAMI["fetched_at"], 1) if WHOAMI["fetched_at"] else None
+    out["nev"] = WHOAMI["data"].get("net_economic_value")
+    out["whoami"] = {**WHOAMI["data"], "age_s": who_age, "error": WHOAMI["error"]}
     from ground_segment.ingestor import STATE as ING
     last = ING.get("last_packet_at")
     age = round(time.time() - last, 1) if last else None
@@ -101,6 +130,28 @@ async def keep_running(name: str, fn) -> None:
             backoff = min(30.0, backoff * 2)
 
 
+async def poll_whoami() -> None:
+    """Keeps WHOAMI fresh for /status. Never raises: a failed poll only shows up as whoami.error."""
+    every = float(os.environ.get("WHOAMI_POLL_S", "60"))
+    api = os.environ.get("SPACERACE_API_URL", "").rstrip("/")
+    token = os.environ.get("SPACERACE_API_TOKEN")
+    if every <= 0 or not api or not token:
+        WHOAMI["error"] = "polling off"
+        return
+    import httpx
+    headers = {"Authorization": f"Bearer {token}", "X-Spacerace-Source": "daemon"}
+    async with httpx.AsyncClient(headers=headers, timeout=10.0) as client:
+        while True:
+            try:
+                r = await client.get(f"{api}/v1/company/whoami")
+                r.raise_for_status()
+                body = r.json()
+                WHOAMI.update(fetched_at=time.time(), error=None, data={k: body.get(k) for k in WHOAMI_KEYS})
+            except Exception as exc:
+                WHOAMI["error"] = repr(exc)[:200]
+            await asyncio.sleep(every)
+
+
 def single_instance_lock():
     """Only one supervisor per machine/DB: two recorders on one token would double-send actions."""
     import fcntl
@@ -126,7 +177,7 @@ async def main() -> None:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(json.dumps({"event": "status_server", "port": port}), flush=True)
 
-    tasks = []
+    tasks = [asyncio.create_task(poll_whoami())]  # not a service: it must not affect "healthy"
     for mod_name, entry in SERVICE_ENTRYPOINTS:
         try:
             mod = importlib.import_module(f"ground_segment.{mod_name}")
