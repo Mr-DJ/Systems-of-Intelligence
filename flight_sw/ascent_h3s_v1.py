@@ -10,10 +10,24 @@ import math
 # Qualified locally with tools/sim_preflight.py --vehicle heavy3s; nothing has run on the server yet.
 # Live-VM rules (tools/lint_vm.py): no tuples, bare builtins, no module-level state, real bools.
 
+def body_mu(telem):
+    # Gravitational parameter without assuming one telemetry layout. A stand run of ascent_h3s_v1 died at T+0 with
+    # KeyError 'body_mu_m3_s2' (issue #54): the live v18.3 server did not send it, though it had earlier in the
+    # day. Fall back to surface gravity x radius^2, then to Earth's constant, so no layout can raise here.
+    mu = telem.get("body_mu_m3_s2", 0.0)
+    if mu <= 0.0:
+        rb = telem.get("body_radius_m", 6371000.0)
+        g0 = telem.get("body_g_ms2", 0.0)
+        if g0 <= 0.0:
+            g0 = telem.get("gravity_ms2", 0.0)
+        mu = g0 * rb * rb if g0 > 0.0 else 398600441800000.0
+    return mu
+
+
 def apsides(telem):
     r = telem["r_m"]
-    mu = telem["body_mu_m3_s2"]
-    rb = telem["body_radius_m"]
+    mu = body_mu(telem)
+    rb = telem.get("body_radius_m", 6371000.0)
     vr = telem["v_radial_ms"]
     vt = telem["v_tangential_ms"]
     en = 0.5 * (vr * vr + vt * vt) - mu / r
@@ -97,9 +111,9 @@ def step(telem, mem):
         # wanted vertical speed: climb toward the target altitude, fading to 0 as speed reaches circular,
         # so the burn ends in a near-circular orbit wherever it is
         target = TARGET_H2 if stage == 1 else TARGET_H
-        short = clamp((sqrt(telem["body_mu_m3_s2"] / r) - vt) / V_TAPER, 0.0, 1.0)
+        short = clamp((sqrt(body_mu(telem) / r) - vt) / V_TAPER, 0.0, 1.0)
         vr_des = clamp((target - alt) / TAU, -150.0, VR_MAX) * short
-        g_loc = telem["body_mu_m3_s2"] / (r * r)
+        g_loc = body_mu(telem) / (r * r)
         a_r_need = g_loc - vt * vt / r + 0.06 * (vr_des - vr)
         a_thr = acc_max * throttle
         s_max = S_MAX_2 if stage == 1 else S_MAX_3
