@@ -51,31 +51,16 @@ def persist_packet(conn: sqlite3.Connection, epoch: int, pkt: dict) -> int:
             "INSERT OR IGNORE INTO stream_packets (stream_epoch, seq, tick, kind, payload_json) VALUES (?,?,?,?,?)",
             (epoch, seq, tick, kind, json.dumps(data)),
         )
-        if kind == "recon_geoscan":
-            for c in data.get("cells", []):
-                conn.execute(
-                    """INSERT OR REPLACE INTO geoscan_cells (body_id, lat_deg, lon_deg, scanned_tick, noise_sigma,
-                       grades_json, terrain_slope_deg, boulder_hazard, horizon_sun_mask) VALUES (?,?,?,?,?,?,?,?,?)""",
-                    (c.get("body_id", data.get("body_id")), c["lat_deg"], c["lon_deg"], c["scanned_tick"],
-                     c.get("noise_sigma"), json.dumps(c.get("grades", {})), c.get("terrain_slope_deg"),
-                     c.get("boulder_hazard"), c.get("horizon_sun_mask")),
-                )
-        elif kind == "action_receipt":
-            conn.execute(
-                """INSERT OR IGNORE INTO action_receipts (stream_epoch, seq, tick, ok, created_id, summary, command_id,
-                   target_node, execute_tick, payload_json) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (epoch, seq, data.get("tick", tick), None if data.get("ok") is None else int(bool(data["ok"])),
-                 data.get("created_id"), data.get("summary"), data.get("command_id"), data.get("target_node"),
-                 data.get("execute_tick"), json.dumps(data)),
-            )
-        elif kind == "flight_playback":
-            conn.execute(
-                """INSERT OR REPLACE INTO flight_logs (flight_id, tick, assembly_id, phase, outcome, diagnostic,
-                   achieved_apoapsis_m, achieved_periapsis_m, payload_json) VALUES (?,?,?,?,?,?,?,?,?)""",
-                (data["id"], data.get("tick", tick), data.get("assembly_id", ""), data.get("phase", ""),
-                 data.get("outcome", ""), data.get("diagnostic", ""), data.get("achieved_apoapsis_m"),
-                 data.get("achieved_periapsis_m"), json.dumps(data)),
-            )
+        # Derived rows go in a savepoint: a malformed packet is still stored and the cursor still moves,
+        # so one bad packet can never make the recorder reconnect and replay it forever (issue #11).
+        conn.execute("SAVEPOINT derived")
+        try:
+            _store_derived(conn, epoch, seq, tick, kind, data)
+            conn.execute("RELEASE SAVEPOINT derived")
+        except Exception as exc:
+            conn.execute("ROLLBACK TO SAVEPOINT derived")
+            conn.execute("RELEASE SAVEPOINT derived")
+            print(f"[ingestor] seq={seq} kind={kind}: stored raw packet only, derived rows skipped ({exc!r})")
         if not prev or prev[0] != epoch or seq > prev[1]:
             conn.execute(
                 "INSERT OR REPLACE INTO stream_cursor (id, stream_epoch, last_seq, updated_at) VALUES (1,?,?,CURRENT_TIMESTAMP)",
@@ -84,6 +69,34 @@ def persist_packet(conn: sqlite3.Connection, epoch: int, pkt: dict) -> int:
     if kind in ("action_receipt", "event", "flight_playback"):
         print(f"[{kind}] tick={tick} {json.dumps(data)[:240]}")
     return seq
+
+
+def _store_derived(conn: sqlite3.Connection, epoch: int, seq: int, tick: int, kind: str, data: dict) -> None:
+    if kind == "recon_geoscan":
+        for c in data.get("cells", []):
+            conn.execute(
+                """INSERT OR REPLACE INTO geoscan_cells (body_id, lat_deg, lon_deg, scanned_tick, noise_sigma,
+                   grades_json, terrain_slope_deg, boulder_hazard, horizon_sun_mask) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (c.get("body_id", data.get("body_id")), c["lat_deg"], c["lon_deg"], c["scanned_tick"],
+                 c.get("noise_sigma"), json.dumps(c.get("grades", {})), c.get("terrain_slope_deg"),
+                 c.get("boulder_hazard"), c.get("horizon_sun_mask")),
+            )
+    elif kind == "action_receipt":
+        conn.execute(
+            """INSERT OR IGNORE INTO action_receipts (stream_epoch, seq, tick, ok, created_id, summary, command_id,
+               target_node, execute_tick, payload_json) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (epoch, seq, data.get("tick", tick), None if data.get("ok") is None else int(bool(data["ok"])),
+             data.get("created_id"), data.get("summary"), data.get("command_id"), data.get("target_node"),
+             data.get("execute_tick"), json.dumps(data)),
+        )
+    elif kind == "flight_playback":
+        conn.execute(
+            """INSERT OR REPLACE INTO flight_logs (flight_id, tick, assembly_id, phase, outcome, diagnostic,
+               achieved_apoapsis_m, achieved_periapsis_m, payload_json) VALUES (?,?,?,?,?,?,?,?,?)""",
+            (data["id"], data.get("tick", tick), data.get("assembly_id", ""), data.get("phase", ""),
+             data.get("outcome", ""), data.get("diagnostic", ""), data.get("achieved_apoapsis_m"),
+             data.get("achieved_periapsis_m"), json.dumps(data)),
+        )
 
 
 async def backfill_http(client: httpx.AsyncClient, api: str, conn, epoch: int, after_seq: int) -> int:
