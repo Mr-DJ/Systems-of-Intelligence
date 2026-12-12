@@ -378,3 +378,404 @@ def high_gain_bandwidth_kbps(r_au: float, dish_mbps: float = 150.0, relay_booste
 
 def light_lag_ticks(light_time_s: float) -> int:
     return math.ceil(2.0 * light_time_s / 31_104.0)
+
+
+# --------------------------------------------------------------------------- lifter reach (calibrated)
+# Starter Lifter Mk-I as our telemetry reports it (bp_starter_lifter_mk1): S1 reusable methalox, S2 hydrolox.
+# thrust_kn is the stage total (S1 9 x 890 kN, S2 2 x 580 kN; tools/sim_preflight.py KNOWN_FACTS).
+# bus_t is what the measured SECO stack weighs beyond the S2 dry mass: 14.21 t - 9.989 t (see MK1_SECO_DRY_T).
+STARTER_LIFTER_MK1 = {
+    "stages": [
+        {"name": "Booster-S1", "propellant": "methalox", "prop_t": 410.0, "dry_t": 31.627, "eps": 16.0,
+         "thrust_kn": 8010.0},
+        {"name": "Upper-S2", "propellant": "hydrolox", "prop_t": 110.0, "dry_t": 9.989, "eps": 78.0,
+         "thrust_kn": 1160.0},
+    ],
+    "fairing_t": 1.615,
+    "bus_t": 4.221,
+    "cargo_capacity_t": 13.5,
+}
+
+# Calibration data: two server-measured HITL flight-stand runs, GitHub issue #30 on Mr-DJ/Systems-of-Intelligence
+# (Dev 1 comment). earth_andoya, azimuth -20 deg, flight_sw/ascent_v2.py, SECO at ~200 km circular
+# (199 x 205 km and 196 x 206 km).
+STAND_RUNS = ((0.0, 18.63), (12.5, 7.34))  # (payload t, S2 propellant left at SECO t)
+STAND_LAT_DEG, STAND_AZ_DEG, STAND_ALT_KM = 69.294, -20.0, 200.0
+# S2 + bus dry stack at SECO: 32.83 - 18.63 = 14.20 t (run 1), 34.05 - 7.34 - 12.5 = 14.21 t (run 2).
+MK1_SECO_DRY_T = 14.21
+# ascent_v2 separates S1 at stage_fuel_t <= 28 t (booster-landing reserve), so the stand runs burned 382 t of S1.
+S1_RESERVE_T = 28.0
+# S1 average Isp = Isp_vac * eta_p. eta_p is the rules' nozzle backpressure (/docs/physics 4.2,
+# loss = p_amb/101325 * (0.045 + 0.0072 * eps)); its time average over ascent_v2's S1 burn in the local RK4 sim
+# (tools/sim_ascent.py, az -20, 0 t and 12.5 t) is 0.942 and 0.939. Taken from the rules, not fitted.
+S1_ISP_AVG_FACTOR = 0.94
+# Ascent dv need = v_circ(200 km) - v_rot(lat, az) + ASCENT_LOSS_BASE_MS + S2_GRAVITY_LOSS_MS2 * t_S2burn.
+# A constant loss cannot fit both runs: the 12.5 t run burned 11.3 t more S2 propellant, i.e. 272 m/s more S2 dv,
+# while its S1 dv is only 143 m/s lower, so a constant-loss fit needs S1_ISP_AVG_FACTOR = 1.79 (unphysical).
+# The extra need is gravity loss during the longer S2 burn (S2 T/W is below 1 at ignition), so the second
+# parameter is a loss rate per second of S2 burn. Both are fitted exactly to STAND_RUNS by fit_ascent_losses().
+# Only az -20 from Andoya was measured: other azimuths/sites move the need by v_rot alone, and payloads outside
+# 0..12.5 t are extrapolations.
+ASCENT_LOSS_BASE_MS = 839.58
+S2_GRAVITY_LOSS_MS2 = 2.9091
+
+# Earth shell planes (inc_deg, lon_asc_node_deg) from /v1/catalog orbital_elements (static, tick ~1780).
+# Orbit-to-orbit launch_transit is a 3D patched-conic Lambert between the two nodes' states, so the plane change
+# it charges is the angle between the orbit normals (inclination AND node), not just the inclination difference.
+SHELL_PLANE = {"leo_equatorial": (2.5, 18.0), "leo_return": (51.64, 112.0), "leo_freeflyer": (28.5, 148.0),
+               "sso_polar": (97.6, 78.0), "meo_ring": (55.0, 45.0), "geo_ring": (0.2, 0.0)}
+# /docs/actions launch_transit: Earth surface launches go to LEO/SSO nodes only; MEO/GEO need a second,
+# orbit-to-orbit leg from one of these.
+LAUNCH_SHELLS = ("leo_equatorial", "leo_return", "leo_freeflyer", "sso_polar")
+
+
+def v_rot_ms(lat_deg: float, az_deg: float) -> float:
+    """Surface rotational assist (/docs/physics 2): 465.1 * cos(lat) * sin(az)."""
+    return V_EQ_EARTH * math.cos(math.radians(lat_deg)) * math.sin(math.radians(az_deg))
+
+
+def achieved_inc_deg(lat_deg: float, az_deg: float) -> float:
+    """Direct-ascent inclination (/docs/physics 2): cos(inc) = cos(lat) * sin(az)."""
+    c = math.cos(math.radians(lat_deg)) * math.sin(math.radians(az_deg))
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
+def plane_angle_deg(inc1_deg: float, raan1_deg: float, inc2_deg: float, raan2_deg: float) -> float:
+    """Angle between two orbit planes: cos(t) = cos i1 cos i2 + sin i1 sin i2 cos(dOmega)."""
+    i1, i2, dn = math.radians(inc1_deg), math.radians(inc2_deg), math.radians(raan2_deg - raan1_deg)
+    c = math.cos(i1) * math.cos(i2) + math.sin(i1) * math.sin(i2) * math.cos(dn)
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
+def raise_dv_ms(from_alt_km: float, to_alt_km: float) -> float:
+    """Coplanar Hohmann between two circular Earth orbits; negative when lowering (approximates the saving of a
+    lower insertion)."""
+    if to_alt_km == from_alt_km:
+        return 0.0
+    dv = hohmann_dv_ms(MU_KM3["earth"], 6371.0 + from_alt_km, 6371.0 + to_alt_km)["dv_total_ms"]
+    return dv if to_alt_km > from_alt_km else -dv
+
+
+def _s1_dv_ms(payload_t: float, lifter: dict, s1_reserve_t: float) -> float:
+    """S1 dv; the fairing rides through S1 (ascent_v2 drops it ~15 s into the S2 burn, modelled as at S2 ignition)."""
+    s1, s2 = lifter["stages"]
+    upper = s2["dry_t"] + lifter["bus_t"] + s2["prop_t"] + payload_t + lifter["fairing_t"]
+    m0 = s1["dry_t"] + s1["prop_t"] + upper
+    isp = isp_vac_s(s1["propellant"], s1["eps"]) * S1_ISP_AVG_FACTOR
+    return rocket_dv_ms(isp, m0, m0 - (s1["prop_t"] - s1_reserve_t))
+
+
+def _s2_burn_dv_s(payload_t: float, used_t: float, lifter: dict) -> tuple[float, float]:
+    """(ideal dv, burn time s) of S2 burning `used_t` at full vacuum thrust."""
+    s2 = lifter["stages"][1]
+    isp = isp_vac_s(s2["propellant"], s2["eps"])
+    m0 = s2["dry_t"] + lifter["bus_t"] + s2["prop_t"] + payload_t
+    return rocket_dv_ms(isp, m0, m0 - used_t), used_t * isp * G0 / s2["thrust_kn"]
+
+
+def fit_ascent_losses(runs=STAND_RUNS, lifter: dict = STARTER_LIFTER_MK1, s1_reserve_t: float = S1_RESERVE_T,
+                      lat_deg: float = STAND_LAT_DEG, az_deg: float = STAND_AZ_DEG,
+                      alt_km: float = STAND_ALT_KM) -> tuple[float, float]:
+    """Solve (ASCENT_LOSS_BASE_MS, S2_GRAVITY_LOSS_MS2) exactly from two stand runs (payload t, S2 prop left t)."""
+    (p1, l1), (p2, l2) = runs
+    s2_prop = lifter["stages"][1]["prop_t"]
+    base = v_circ_ms(MU_KM3["earth"], 6371.0 + alt_km) - v_rot_ms(lat_deg, az_deg)
+    rows = []
+    for p, left in ((p1, l1), (p2, l2)):
+        dv2, t2 = _s2_burn_dv_s(p, s2_prop - left, lifter)
+        rows.append((_s1_dv_ms(p, lifter, s1_reserve_t) + dv2 - base, t2))
+    (y1, t1), (y2, t2) = rows
+    k = (y2 - y1) / (t2 - t1)
+    return y1 - k * t1, k
+
+
+def _ascent_to_stand_orbit(payload_t: float, lat_deg: float, az_deg: float, lifter: dict,
+                           s1_reserve_t: float) -> tuple[float, float]:
+    """(S2 propellant left t, dv still missing m/s) at SECO in the STAND_ALT_KM orbit, calibrated model."""
+    s2_prop = lifter["stages"][1]["prop_t"]
+    base = (v_circ_ms(MU_KM3["earth"], 6371.0 + STAND_ALT_KM) - v_rot_ms(lat_deg, az_deg) + ASCENT_LOSS_BASE_MS
+            - _s1_dv_ms(payload_t, lifter, s1_reserve_t))
+
+    def short(used: float) -> float:  # dv still missing after burning `used` t of S2 (decreasing in `used`)
+        dv2, t2 = _s2_burn_dv_s(payload_t, used, lifter)
+        return base + S2_GRAVITY_LOSS_MS2 * t2 - dv2
+
+    if short(s2_prop) > 0.0:
+        return 0.0, short(s2_prop)
+    lo, hi = 0.0, s2_prop
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if short(mid) > 0.0 else (lo, mid)
+    return s2_prop - hi, 0.0
+
+
+def s2_prop_left_t(payload_t: float, lat_deg: float = STAND_LAT_DEG, az_deg: float = STAND_AZ_DEG,
+                   lifter: dict = STARTER_LIFTER_MK1, s1_reserve_t: float = S1_RESERVE_T) -> float:
+    """S2 propellant left at SECO in the ~200 km stand orbit (calibrated); 0.0 if S2 runs dry first."""
+    return _ascent_to_stand_orbit(payload_t, lat_deg, az_deg, lifter, s1_reserve_t)[0]
+
+
+def orbit_dv_left_ms(payload_t: float, parking_alt_km: float = STAND_ALT_KM, lat_deg: float = STAND_LAT_DEG,
+                     az_deg: float = STAND_AZ_DEG, lifter: dict = STARTER_LIFTER_MK1,
+                     s1_reserve_t: float = S1_RESERVE_T) -> float:
+    """Calibrated S2 dv left in a circular `parking_alt_km` orbit carrying `payload_t`. Negative when the lifter
+    does not make orbit (minus the dv it is short). The ascent is calibrated at STAND_ALT_KM; another parking
+    altitude is charged as a coplanar Hohmann from there."""
+    left, missing = _ascent_to_stand_orbit(payload_t, lat_deg, az_deg, lifter, s1_reserve_t)
+    if missing > 0.0:
+        return -missing - max(0.0, raise_dv_ms(STAND_ALT_KM, parking_alt_km))
+    s2 = lifter["stages"][1]
+    dry = s2["dry_t"] + lifter["bus_t"] + payload_t
+    dv = rocket_dv_ms(isp_vac_s(s2["propellant"], s2["eps"]), dry + left, dry)
+    return dv - raise_dv_ms(STAND_ALT_KM, parking_alt_km)
+
+
+def lifter_dv_ms(payload_t: float, lifter: dict = STARTER_LIFTER_MK1, s1_reserve_t: float = 0.0) -> float:
+    """Ideal (loss-free) dv of the whole stack carrying `payload_t`, S1 at its average in-atmosphere Isp."""
+    s2 = lifter["stages"][1]
+    m0 = s2["dry_t"] + lifter["bus_t"] + s2["prop_t"] + payload_t
+    return _s1_dv_ms(payload_t, lifter, s1_reserve_t) + rocket_dv_ms(
+        isp_vac_s(s2["propellant"], s2["eps"]), m0, m0 - s2["prop_t"])
+
+
+def max_payload_t(dv_after_parking_ms: float, parking_alt_km: float = STAND_ALT_KM, lat_deg: float = STAND_LAT_DEG,
+                  az_deg: float = STAND_AZ_DEG, lifter: dict = STARTER_LIFTER_MK1,
+                  s1_reserve_t: float = S1_RESERVE_T) -> float:
+    """Largest payload with `dv_after_parking_ms` left in the parking orbit (0.0 if an empty lifter falls short).
+    Not capped at the cargo limit."""
+    def ok(p: float) -> bool:
+        return orbit_dv_left_ms(p, parking_alt_km, lat_deg, az_deg, lifter, s1_reserve_t) >= dv_after_parking_ms
+
+    if not ok(0.0):
+        return 0.0
+    lo, hi = 0.0, 100.0
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if ok(mid) else (lo, mid)
+    return lo
+
+
+def launch_leg(lat_deg: float, min_az_deg: float, max_az_deg: float, shell: str,
+               parking_alt_km: float = STAND_ALT_KM) -> dict:
+    """Earth launch into a LEO/SSO shell. Returns the best in-corridor azimuth and the dv the upper stage spends
+    after reaching the parking orbit: Hohmann up to the shell + the rules' plane change at the shell's orbital speed
+    (dv_plane = 2 v_orb sin(|inc_achieved - inc_target| / 2)). The azimuth minimises that dv minus the rotational
+    assist, because the calibrated ascent turns 1 m/s of assist into ~1 m/s more dv left."""
+    alt = SHELL_A_KM[shell] - 6371.0
+    v_orb = v_circ_ms(MU_KM3["earth"], SHELL_A_KM[shell])
+    best = None
+    steps = max(1, int(round((max_az_deg - min_az_deg) * 4)))
+    for i in range(steps + 1):
+        az = min_az_deg + (max_az_deg - min_az_deg) * i / steps
+        inc = achieved_inc_deg(lat_deg, az)
+        need = raise_dv_ms(parking_alt_km, alt) + plane_change_dv_ms(v_orb, inc - SHELL_INC[shell])
+        cost = need - v_rot_ms(lat_deg, az)
+        if best is None or cost < best[0]:
+            best = (cost, az, need, inc)
+    assert best is not None
+    _, az, need, inc = best
+    return {"shell": shell, "azimuth_deg": round(az, 2), "inc_achieved_deg": round(inc, 2), "dv_need_ms": need,
+            "route": f"launch az {az:.1f} (inc {inc:.1f})"}
+
+
+def transfer_dv_ms(from_shell: str, to_shell: str, planes: dict = SHELL_PLANE) -> dict:
+    """Orbit-to-orbit estimate: Hohmann with the plane change (angle between the two node planes, inclination and
+    node) split between the two burns at the cheapest ratio (1 deg steps). The server instead charges the
+    ejection + capture burns of its 3D Lambert at the caller's tof; a well-chosen tof costs about this, a poor
+    one more."""
+    i1, o1 = planes[from_shell]
+    i2, o2 = planes[to_shell]
+    ang = plane_angle_deg(i1, o1, i2, o2)
+    mu, r1, r2 = MU_KM3["earth"], SHELL_A_KM[from_shell], SHELL_A_KM[to_shell]
+    v1, v2 = v_circ_ms(mu, r1), v_circ_ms(mu, r2)
+    at = 0.5 * (r1 + r2)
+    u1 = math.sqrt(mu * (2 / r1 - 1 / at)) * 1000.0  # transfer-orbit speed at r1 and at r2
+    u2 = math.sqrt(mu * (2 / r2 - 1 / at)) * 1000.0
+    best = None
+    for i in range(int(ang) + 2):
+        d1 = min(float(i), ang)
+        b1 = math.sqrt(max(0.0, v1 ** 2 + u1 ** 2 - 2 * v1 * u1 * math.cos(math.radians(d1))))
+        b2 = math.sqrt(max(0.0, u2 ** 2 + v2 ** 2 - 2 * u2 * v2 * math.cos(math.radians(ang - d1))))
+        if best is None or b1 + b2 < best[0]:
+            best = (b1 + b2, b1, b2, d1)
+    assert best is not None
+    return {"dv1_ms": best[1], "dv2_ms": best[2], "dv_total_ms": best[0], "plane_angle_deg": ang,
+            "plane_at_first_burn_deg": best[3], "tof_hours": math.pi * math.sqrt(at ** 3 / mu) / 3600.0}
+
+
+def shell_need_ms(lat_deg: float, min_az_deg: float, max_az_deg: float, shell: str,
+                  planes: dict = SHELL_PLANE, parking_alt_km: float = STAND_ALT_KM) -> dict:
+    """Cheapest post-parking dv into any Earth shell: a direct launch leg (LEO/SSO shells only) or a launch into
+    another LEO/SSO shell plus an orbit-to-orbit transfer, whichever is cheaper net of rotational assist."""
+    best = None
+    if shell in LAUNCH_SHELLS:
+        r = launch_leg(lat_deg, min_az_deg, max_az_deg, shell, parking_alt_km)
+        best = (r["dv_need_ms"] - v_rot_ms(lat_deg, r["azimuth_deg"]), {**r, "via": None})
+    for via in LAUNCH_SHELLS:
+        if via == shell:
+            continue
+        leg = launch_leg(lat_deg, min_az_deg, max_az_deg, via, parking_alt_km)
+        x = transfer_dv_ms(via, shell, planes)
+        total = leg["dv_need_ms"] + x["dv_total_ms"]
+        cost = total - v_rot_ms(lat_deg, leg["azimuth_deg"])
+        if best is None or cost < best[0]:
+            best = (cost, {"shell": shell, "azimuth_deg": leg["azimuth_deg"], "dv_need_ms": total, "via": via,
+                           "inc_achieved_deg": leg["inc_achieved_deg"], "tof_hours": x["tof_hours"],
+                           "route": f"{leg['route']} -> {via} -> transfer, plane {x['plane_angle_deg']:.1f} deg"})
+    assert best is not None
+    return best[1]
+
+
+def shell_collision_risk(catalog: dict) -> dict[str, float]:
+    """collision_risk_pct per Earth shell from a /v1/catalog pull."""
+    return {n["id"]: float(n["collision_risk_pct"]) for n in catalog.get("nodes", [])
+            if n["id"] in SHELL_A_KM and n.get("collision_risk_pct") is not None}
+
+
+def shell_planes(catalog: dict) -> dict[str, tuple[float, float]]:
+    """(inc_deg, lon_asc_node_deg) per Earth shell from a /v1/catalog pull, SHELL_PLANE where missing."""
+    out = dict(SHELL_PLANE)
+    for n in catalog.get("nodes", []):
+        el = n.get("orbital_elements") or {}
+        if n["id"] in SHELL_A_KM and el.get("inc_deg") is not None:
+            out[n["id"]] = (float(el["inc_deg"]), float(el.get("lon_asc_node_deg") or 0.0))
+    return out
+
+
+def reach_table(lat_deg: float, min_az_deg: float, max_az_deg: float, payload_t: float | None = None,
+                lifter: dict = STARTER_LIFTER_MK1, risk: dict | None = None, planes: dict = SHELL_PLANE,
+                s1_reserve_t: float = S1_RESERVE_T) -> list[dict]:
+    """Per Earth shell, calibrated to the stand runs: dv needed after the 200 km parking orbit, S2 dv available
+    there with `payload_t` (0 t if None), max payload (capped at cargo capacity), collision_risk_pct of the shell
+    and of the launch shell a MEO/GEO route passes through (from `risk`, e.g. shell_collision_risk(catalog)) and,
+    if `payload_t` is given, whether it fits."""
+    p = payload_t or 0.0
+    rows = []
+    for shell in SHELL_A_KM:
+        r = shell_need_ms(lat_deg, min_az_deg, max_az_deg, shell, planes)
+        r["dv_avail_ms"] = orbit_dv_left_ms(p, STAND_ALT_KM, lat_deg, r["azimuth_deg"], lifter, s1_reserve_t)
+        r["max_payload_t"] = min(max_payload_t(r["dv_need_ms"], STAND_ALT_KM, lat_deg, r["azimuth_deg"], lifter,
+                                               s1_reserve_t), lifter["cargo_capacity_t"])
+        r["collision_risk_pct"] = (risk or {}).get(shell)
+        r["via_collision_risk_pct"] = (risk or {}).get(r["via"]) if r["via"] else None
+        if payload_t is not None:
+            r["fits"] = r["dv_avail_ms"] >= r["dv_need_ms"] and payload_t <= lifter["cargo_capacity_t"]
+        rows.append(r)
+    return sorted(rows, key=lambda r: r["dv_need_ms"])
+
+
+# --------------------------------------------------------------------------- kick stage / custom stage sizing
+# A vacuum-built hydrolox kick stage: eps 120 (Isp 473.2 s), one 110 kN engine. Any StageSpec fields work.
+KICK_HYDROLOX = {"propellant": "hydrolox", "eps": 120.0, "engine_count": 1, "thrust_per_engine_kn": 110.0,
+                 "vacuum_built": True, "reusable": False}
+
+
+def size_stage_for_dv(payload_t: float, dv_ms: float, stage: dict = KICK_HYDROLOX) -> dict:
+    """Propellant and dry mass of one stage that pushes `payload_t` through `dv_ms`, with the dry mass at the
+    rules' floor (stage_dry_mass_floor_t) and Isp from the expansion ratio (isp_vac_s). `feasible` is False when
+    the tank-mass fraction makes the dv unreachable at any size."""
+    isp = isp_vac_s(stage["propellant"], stage["eps"])
+    ratio = math.exp(dv_ms / (isp * G0))
+
+    def dry(prop: float) -> float:
+        return stage_dry_mass_floor_t(stage["propellant"], prop, stage["engine_count"],
+                                      stage["thrust_per_engine_kn"], stage["eps"], stage.get("reusable", False),
+                                      stage.get("vacuum_built", False))
+
+    prop, feasible = 0.0, True
+    for _ in range(200):  # fixed point prop = (R - 1)(payload + dry(prop)); contracts while (R-1)*tank_frac < 1
+        new = (ratio - 1.0) * (payload_t + dry(prop))
+        if new > 1e5:
+            feasible = False
+            break
+        if abs(new - prop) < 1e-9:
+            prop = new
+            break
+        prop = new
+    d = dry(prop)
+    return {"isp_s": isp, "prop_t": prop, "dry_t": d, "stage_t": prop + d, "gross_t": prop + d + payload_t,
+            "feasible": feasible}
+
+
+def size_stack_for_dv(payload_t: float, dv_ms: float, stages: list[dict]) -> dict:
+    """Size a two- or three-stage stack (listed bottom to top) for `dv_ms`, split evenly between the stages and
+    sized from the top down. Even split is optimal only for equal Isp and structure; good enough to size."""
+    sized, top = [], payload_t
+    for st in reversed(stages):
+        s = size_stage_for_dv(top, dv_ms / len(stages), st)
+        sized.insert(0, s)
+        top = s["gross_t"]
+    return {"stages": sized, "gross_t": top, "feasible": all(s["feasible"] for s in sized)}
+
+
+def kick_stage_plan(payload_t: float, dv_after_parking_ms: float, stage: dict = KICK_HYDROLOX,
+                    lat_deg: float = STAND_LAT_DEG, az_deg: float = STAND_AZ_DEG,
+                    lifter: dict = STARTER_LIFTER_MK1) -> dict:
+    """Kick stage carried as Mk-I cargo: the Mk-I S2 first spends its calibrated leftover dv pushing payload + kick
+    stage, the kick stage supplies the rest. Returns the smallest such kick stage (10 m/s steps), `feasible`, and
+    `fits_cargo` (payload + kick stage within the cargo limit). When no split works, the fields describe a kick
+    stage doing all of `dv_after_parking_ms` alone, for scale.
+    ASSUMPTION: the server lets S2 leftovers and a carried stage both fire for the transfer (not in the docs)."""
+    for i in range(0, int(dv_after_parking_ms // 10) + 1):
+        kick_dv = i * 10.0
+        s = size_stage_for_dv(payload_t, kick_dv, stage)
+        if not s["feasible"]:
+            break
+        s2_dv = orbit_dv_left_ms(s["gross_t"], STAND_ALT_KM, lat_deg, az_deg, lifter)
+        if s2_dv + kick_dv >= dv_after_parking_ms:
+            return {**s, "kick_dv_ms": kick_dv, "s2_dv_ms": s2_dv, "payload_t": payload_t, "feasible": True,
+                    "fits_cargo": s["gross_t"] <= lifter["cargo_capacity_t"]}
+    s = size_stage_for_dv(payload_t, dv_after_parking_ms, stage)
+    return {**s, "kick_dv_ms": dv_after_parking_ms, "s2_dv_ms": 0.0, "payload_t": payload_t, "feasible": False,
+            "fits_cargo": False}
+
+
+def kick_stage_max_payload_t(dv_after_parking_ms: float, stage: dict = KICK_HYDROLOX,
+                             lat_deg: float = STAND_LAT_DEG, az_deg: float = STAND_AZ_DEG,
+                             lifter: dict = STARTER_LIFTER_MK1) -> float:
+    """Largest payload a Mk-I + kick stage (kick_stage_plan) delivers within the cargo limit (0.0 if none)."""
+    def ok(p: float) -> bool:
+        k = kick_stage_plan(p, dv_after_parking_ms, stage, lat_deg, az_deg, lifter)
+        return k["feasible"] and k["fits_cargo"]
+
+    lo, hi = 0.0, lifter["cargo_capacity_t"]
+    if not ok(lo):
+        return 0.0
+    for _ in range(30):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if ok(mid) else (lo, mid)
+    return lo
+
+
+def _main(argv: list[str] | None = None) -> None:
+    """python -m ground_segment.astro reach [SPACEPORT] [--payload T]  (public catalog, $0, no token)."""
+    import argparse
+    import json
+    import os
+    import urllib.request
+    ap = argparse.ArgumentParser(prog="python -m ground_segment.astro")
+    ap.add_argument("cmd", choices=["reach"])
+    ap.add_argument("spaceport", nargs="?", default="earth_andoya")
+    ap.add_argument("--payload", type=float, default=None, help="payload mass in t, e.g. 9.8 for one transmitter")
+    a = ap.parse_args(argv)
+    base = os.environ.get("SPACERACE_API_URL", "https://space-race.durableintel.com").rstrip("/")
+    with urllib.request.urlopen(f"{base}/v1/catalog", timeout=30) as r:
+        cat = json.load(r)
+    sp = {s["id"]: s for s in cat["earth_spaceports"]}[a.spaceport]
+    p = a.payload or 0.0
+    print(f"{sp['id']} lat {sp['lat_deg']:.2f}, corridor [{sp['min_azimuth_deg']}, {sp['max_azimuth_deg']}] deg; "
+          f"Starter Lifter Mk-I calibrated to stand runs (issue #30), {p:.2f} t payload, "
+          f"{STAND_ALT_KM:.0f} km parking, catalog tick {cat.get('tick')}")
+    print(f"  {'shell':15s} {'need':>7s} {'avail':>7s} {'max t':>6s} {'risk%':>6s}  route")
+    rows = reach_table(sp["lat_deg"], sp["min_azimuth_deg"], sp["max_azimuth_deg"], a.payload,
+                       risk=shell_collision_risk(cat), planes=shell_planes(cat))
+    for r in rows:
+        fit = "" if a.payload is None else ("  fits" if r["fits"] else "  NO")
+        risk = "   n/a" if r["collision_risk_pct"] is None else f"{r['collision_risk_pct']:6.1f}"
+        via = "" if r["via_collision_risk_pct"] is None else f" (risk {r['via_collision_risk_pct']:.0f}%)"
+        print(f"  {r['shell']:15s} {r['dv_need_ms']:7.0f} {r['dv_avail_ms']:7.0f} {r['max_payload_t']:6.2f} "
+              f"{risk}  {r['route']}{via}{fit}")
+
+
+if __name__ == "__main__":
+    _main()
