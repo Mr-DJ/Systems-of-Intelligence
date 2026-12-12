@@ -30,3 +30,7 @@ echo 'SPACERACE_API_TOKEN=sr-...' > .env      # gitignored
 
 ## Validation
 Local twin and the paid HITL stand agree: `ascent_v1` from Andoya at az −20° → 199×205 km orbit, T+538 s, max-Q 26.6 kPa, 5.2 g, 18.6 t S2 propellant left.
+
+## Operating rules
+- **Exactly one daemon per company token.** `ground/daemon.py` takes `data/daemon.lock` and refuses a second instance on the same machine. Teammates must NOT start another daemon (or any script that POSTs actions) with the same `sr-...` token from another machine: it would double-submit orders and steal action receipts. Contribute via proposals (`source = "agent:<role>"`) into the DB instead; the governor gates everything.
+- Strategist agent: `ground/agents/strategist.py` (Claude via `anthropic.Anthropic()`, uses `ant auth login` profile or `ANTHROPIC_API_KEY`).

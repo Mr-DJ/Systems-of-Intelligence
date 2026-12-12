@@ -177,7 +177,21 @@ class Ground:
         self.schedule_campaigns()
 
 
+def single_instance_lock():
+    """Refuse to start a second daemon on the same token (duplicate orders / receipt mixups)."""
+    import fcntl
+    f = open(ROOT / "data" / "daemon.lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("another ground daemon is already running on this machine; refusing to start")
+    f.write(str(os.getpid()))
+    f.flush()
+    return f
+
+
 async def main():
+    _lock = single_instance_lock()  # noqa: F841
     g = Ground()
     ing = Ingestor(g.c, g.db, on_packet=g.on_packet)
     g.dlog("ground", "NOTE", f"Ground Segment v2 up: missions={ {m.wf: m.state for m in g.missions} }, "
