@@ -218,7 +218,9 @@ class ComputeCampaign(OrbitFirstMission):
                        f"c{n}-deploy", "bind_site"),
             "bind_site": (f"Bind {SITE_NAME} edge autonomy to Compute-Station-{n} and run compute at full duty.",
                           lambda: [{"kind": "bind_site_autonomy", "assembly_id": st, "program_id": SITE_NAME},
-                                   {"kind": "set_policy", "assembly_id": st, "enabled": True, "duty_cycle": 1.0}],
+                                   {"kind": "set_policy", "assembly_id": st, "enabled": True, "duty_cycle": 1.0},
+                                   # the spent lifter stays in orbit and counts toward NEV: give it thermal FDIR too
+                                   {"kind": "bind_site_autonomy", "assembly_id": asm, "program_id": SITE_NAME}],
                           f"c{n}-bind-site", "operate"),
         }
 
