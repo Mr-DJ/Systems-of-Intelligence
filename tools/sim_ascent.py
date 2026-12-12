@@ -89,6 +89,10 @@ def heavy_3s(fairing_t=1.49, bus_t=BUS_T):
     ], fairing_d=5.0, fairing_l=14.0, fairing_t=fairing_t, bus_t=bus_t)
 
 
+# Named vehicles for the command line and tools/sim_preflight.py (--vehicle). None means the Mk-I default.
+VEHICLES = {"mk1": lambda: None, "heavy3s": heavy_3s}
+
+
 def atmosphere(h_asl, atm_disp):
     if h_asl >= ATM_TOP:
         return 0.0, 0.0, 300.0
@@ -137,8 +141,10 @@ def load_step(path):
 
 
 def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0, seed=None, target_alt=220_000.0,
-        verbose=False, t_max=1200.0, max_q=None, vehicle=None):
-    """vehicle: a make_vehicle() dict with any number of stages; default is the Starter Lifter Mk-I."""
+        verbose=False, t_max=1200.0, max_q=None, vehicle=None, stage_disp=0.0):
+    """vehicle: a make_vehicle() dict with any number of stages; default is the Starter Lifter Mk-I.
+    stage_disp (e.g. 0.03): per-seed, per-stage +/- spread on each stage's thrust and Isp, on top of the common
+    thrust dispersion; a stress case for weak upper stages. 0 (the default) leaves results unchanged."""
     veh = vehicle or dict(stages=STAGES, fairing_d=FAIRING_D, fairing_l=FAIRING_L, fairing_t=FAIRING_T, bus_t=BUS_T)
     stages = veh["stages"]
     q_lim_faired = max_q if max_q else MAX_Q
@@ -146,6 +152,10 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
     atm_disp = rng.uniform(0.985, 1.015) if seed is not None else 1.0
     thrust_disp = rng.uniform(0.990, 1.010) if seed is not None else 1.0
     wind_disp = rng.uniform(-1.0, 1.0) if seed is not None else 0.0
+    srng = random.Random(None if seed is None else 7919 * seed + 1)  # separate stream: other dispersions unchanged
+    spread = stage_disp if seed is not None else 0.0
+    st_thr = [srng.uniform(1 - spread, 1 + spread) if spread else 1.0 for _ in stages]
+    st_isp = [srng.uniform(1 - spread, 1 + spread) if spread else 1.0 for _ in stages]
 
     v_rot = 465.1 * math.cos(math.radians(lat)) * math.sin(math.radians(az))
     r, th, vr, vt = R, 0.0, 0.0, v_rot
@@ -175,7 +185,8 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
         s = stages[stage]
         loss = max(0.0, min(0.72, (p_amb / 101_325.0) * (0.045 + 0.0072 * s["eps"])))
         eta = max(0.20, 1.0 - loss)
-        f_max_kn = s["n"] * s["f_eng"] * eta * thrust_disp
+        f_max_kn = s["n"] * s["f_eng"] * eta * thrust_disp * st_thr[stage]
+        isp_now = s["isp_vac"] * st_isp[stage]
         m = mass_kg()
         apo, peri, ecc = apsides(r, vr, vt)
 
@@ -187,7 +198,7 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
                  "max_q_limit_pa": q_lim_faired if fairing or h_asl >= ATM_TOP else 14_000.0, "atm_pressure_pa": p_amb,
                  "g_load": g_now, "mass_t": m / 1000.0, "stage_idx": stage, "stage_fuel_t": fuel[stage],
                  "engine_count": s["n"], "single_engine_thrust_kn": s["f_eng"], "min_throttle": 0.32,
-                 "max_thrust_kn": f_max_kn, "isp_eff_s": s["isp_vac"] * eta, "nozzle_eps": s["eps"],
+                 "max_thrust_kn": f_max_kn, "isp_eff_s": isp_now * eta, "nozzle_eps": s["eps"],
                  "fairing_attached": fairing, "wind_shear_ms": live_shear}
         cmd = step(telem, mem) or {}
         thr = float(cmd.get("throttle", 0.0))
@@ -210,7 +221,12 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
             ok = peri >= MIN_SAFE_PERI and ecc < 0.22 and apo < 4 * max(target_alt, MIN_SAFE_PERI)
             outcome = "orbit_achieved" if ok else "seco_outside_envelope"
             events.append(f"T+{t:.1f}s SECO apo={apo/1e3:.1f} km peri={peri/1e3:.1f} km e={ecc:.3f}")
-            return dict(outcome=outcome, t=t, apo_km=apo / 1e3, peri_km=peri / 1e3, ecc=ecc,
+            # vacuum dv left in the last stage, i.e. what a transfer burn can still use
+            last = len(stages) - 1
+            m_end = mass_kg() - (veh["fairing_t"] * 1000.0 if fairing else 0.0)
+            dv_left = (stages[last]["isp_vac"] * st_isp[last] * G0 * math.log(m_end / (m_end - fuel[last] * 1000.0))
+                       if stage == last and fuel[last] > 0 else 0.0)
+            return dict(dv_left_ms=dv_left, outcome=outcome, t=t, apo_km=apo / 1e3, peri_km=peri / 1e3, ecc=ecc,
                         peak_q=peak_q, peak_g=peak_g, s1_fuel_at_sep=mem.get("_s1sep"), events=events,
                         s2_fuel_left=fuel[-1], sep_state=sep_state, fuel_left=list(fuel), stage=stage,
                         mass_t=m / 1000.0)
@@ -221,7 +237,7 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
 
         # fuel exhaustion
         f_n = f_max_kn * 1000.0 * thr if fuel[stage] > 0 else 0.0
-        mdot = f_n / (s["isp_vac"] * eta * G0) / 1000.0  # t/s
+        mdot = f_n / (isp_now * eta * G0) / 1000.0  # t/s
         if fuel[stage] <= 0 and stage == len(stages) - 1:
             return dict(outcome="fuel_exhausted", t=t, apo_km=apo / 1e3, peri_km=peri / 1e3, ecc=ecc,
                         peak_q=peak_q, peak_g=peak_g, events=events, s2_fuel_left=0.0)
@@ -286,23 +302,31 @@ if __name__ == "__main__":
     ap.add_argument("--max-q", type=float, default=MAX_Q)
     ap.add_argument("--wind", type=float, default=0.0)
     ap.add_argument("--payload", type=float, default=0.0)
+    ap.add_argument("--vehicle", choices=sorted(VEHICLES), default="mk1")
+    ap.add_argument("--stage-disp", type=float, default=0.0, help="per-stage thrust/Isp spread per seed, e.g. 0.03")
     a = ap.parse_args()
     if a.lat == HOME_LAT and not (AZ_MIN <= a.az <= AZ_MAX):
         ap.error(f"--az {a.az} is outside earth_andoya's corridor [{AZ_MIN}, {AZ_MAX}]")
     step = load_step(a.script)
-    print("Stage dry masses (t):", {s["name"]: round(s["dry"], 2) for s in STAGES},
-          "Isp vac:", {s["name"]: round(s["isp_vac"], 1) for s in STAGES})
+    veh = VEHICLES[a.vehicle]()
+    vs = veh["stages"] if veh else STAGES
+    print(f"{a.vehicle} stage dry masses (t):", {s["name"]: round(s["dry"], 2) for s in vs},
+          "Isp vac:", {s["name"]: round(s["isp_vac"], 1) for s in vs})
     if a.seeds == 0:
-        res = fly(step, a.lat, a.az, a.elev, a.wind, a.payload, None, verbose=True, max_q=a.max_q)
+        res = fly(step, a.lat, a.az, a.elev, a.wind, a.payload, None, verbose=True, max_q=a.max_q, vehicle=veh)
         for e in res.pop("events", []):
             print("  ", e)
         print(res)
     else:
         outcomes = {}
         for sd in range(a.seeds):
-            res = fly(load_step(a.script), a.lat, a.az, a.elev, a.wind, a.payload, sd, max_q=a.max_q)
+            res = fly(load_step(a.script), a.lat, a.az, a.elev, a.wind, a.payload, sd, max_q=a.max_q, vehicle=veh,
+                      stage_disp=a.stage_disp)
             outcomes.setdefault(res["outcome"], []).append(res)
         for k, v in outcomes.items():
             ex = v[0]
             print(f"{k}: {len(v)}/{a.seeds}  e.g. " + ", ".join(f"{x}={ex[x]:.2f}" if isinstance(ex.get(x), float) else f"{x}={ex.get(x)}"
                                                          for x in ("apo_km", "peri_km", "ecc", "peak_q", "s2_fuel_left") if x in ex))
+            dvs = sorted(x["dv_left_ms"] for x in v if x.get("dv_left_ms"))
+            if dvs:
+                print(f"   dv left (m/s): min {dvs[0]:.0f}  median {dvs[len(dvs) // 2]:.0f}  max {dvs[-1]:.0f}")
