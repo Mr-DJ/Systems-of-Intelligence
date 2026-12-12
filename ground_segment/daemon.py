@@ -49,9 +49,11 @@ class Intent:
 # nothing away. Everything else needs a person to set status='approved'. That includes sells, sell orders,
 # tariffs, listings and set_policy (a bad price or a power beam aimed at a rival is not reversible), and
 # any kind added to the game later.
+# Binding or deleting a program is not in the list: it costs nothing, but it changes what a craft that is
+# already flying or earning does on its next tick (a wrong site program switches a satellite's income off,
+# or lets it overheat). An upload changes nothing until it is bound, so uploads stay free.
 FREE_KINDS = {
-    "upload_flight_software", "bind_flight_software", "delete_flight_software",
-    "upload_site_autonomy", "bind_site_autonomy", "delete_site_autonomy",
+    "upload_flight_software", "upload_site_autonomy",
     "register_blueprint", "design_parametric_vehicle", "delete_blueprint",
     "cancel_listing", "cancel_market_order", "cancel_p2p_proposal", "cancel_queued_command",
 }

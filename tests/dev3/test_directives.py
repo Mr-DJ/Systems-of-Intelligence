@@ -48,6 +48,23 @@ def test_governor_denies_unclassified_kinds_by_default(spec):
     assert daemon.govern(row([{"kind": "brand_new_action"}]), RICH, spec).decision == "needs_human"
 
 
+def test_governor_sends_a_program_bind_or_delete_to_a_person():
+    """Free, but it changes what a craft that is already flying or earning does on its next tick."""
+    spec = dispatcher.load_spec()  # the bundled server schema: the fixture spec has only a few kinds
+    for action in ({"kind": "bind_site_autonomy", "assembly_id": "asm-1", "program_id": "edge-1"},
+                   {"kind": "delete_site_autonomy", "program_id": "edge-1"},
+                   {"kind": "bind_flight_software", "assembly_id": "asm-1", "phase": "ascent", "program_id": "gnc-1"},
+                   {"kind": "delete_flight_software", "program_id": "gnc-1"}):
+        verdict = daemon.govern(row([action]), RICH, spec)
+        assert verdict.decision == "needs_human" and "person must approve" in verdict.reason, action
+
+
+def test_governor_still_approves_an_upload_on_its_own():
+    spec = dispatcher.load_spec()
+    upload = {"kind": "upload_site_autonomy", "name": "p", "source": "def step_site(telem, mem):\n    return {}\n"}
+    assert daemon.govern(row([upload]), RICH, spec).decision == "approve"
+
+
 def propose(db, actions, created_tick=5):
     with db:
         cur = db.execute("INSERT INTO directives (source, title, reasoning, actions_json, created_tick) "
