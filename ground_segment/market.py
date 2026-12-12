@@ -31,6 +31,13 @@ MACRO = {  # sector: (base price, Q_cap at start, Q_cap at end, unit)
 EXPORT_INDEX = {"zero_g_semiconductors": 137_700.0, "zblan_fiber": 175_000.0, "zero_g_biopharma": 241_800.0,
                 "refined_rare": 58_500.0, "thorium_isotopes": 92_000.0, "pgms": 105_000.0}
 BEAM_COUPLING = {"geo_ring": 1.00, "meo_ring": 0.88, "sso_polar": 0.88}           # LEO shells 0.62
+# Starter Lifter Mk-I full load (quickstart step 3: S1 410 t methalox, S2 110 t hydrolox).
+MK1_LOAD_T = {"lox": 414.1, "lch4": 90.2, "lh2": 15.8}
+TRANSMITTER_DRAW_KW = 12.0             # solar_power_transmitter power_draw_kw (catalog)
+# ASSUMPTION: the catalog's collision_risk_pct is read as the chance of losing an asset within
+# RISK_HORIZON_TICKS at today's debris level, i.e. a constant per-tick hazard. The docs don't define it;
+# Duc's SSO stations lasted ~320 ticks while the risk climbed to 100%. Calibrate against the next loss.
+RISK_HORIZON_TICKS = 100.0
 SUNLIT_DUTY = {"geo_ring": 0.98, "meo_ring": 0.86, "sso_polar": 0.93, "lunar_gateway": 1.0,
                "eml4_shipyard": 1.0, "sel1_sentinel": 1.0, "llo_depot": 0.60, "low_mars_orbit": 0.66}  # LEO 0.66
 
@@ -98,15 +105,20 @@ def propellant_bill(mids: dict[str, float], propellant: str, total_t: float) -> 
     return {"lines": priced, "total_usd": sum(v["usd"] for v in priced.values())}
 
 
+def load_fill_cost(mids: dict[str, float], load_t: dict[str, float]) -> float:
+    """Fill cost for tonnes per commodity, one spot order per commodity, e.g. MK1_LOAD_T."""
+    return sum(spot_buy_cost(mids[c], t, c) for c, t in load_t.items() if t > 0)
+
+
 def vehicle_fill_cost(mids: dict[str, float], stages: list[tuple[str, float]]) -> float:
-    """Fill cost for a whole vehicle, e.g. Starter Lifter Mk-I = [("methalox", s1_t), ("hydrolox", s2_t)].
+    """Fill cost for a whole vehicle, e.g. Starter Lifter Mk-I = [("methalox", 410), ("hydrolox", 110)].
     Shared commodities (lox) are bought as one order so AMM impact is not under-counted."""
     totals: dict[str, float] = {}
     for prop, t in stages:
         lox_frac, fuel = LOX_FRAC_AND_FUEL[prop]
         totals["lox"] = totals.get("lox", 0.0) + t * lox_frac
         totals[fuel] = totals.get(fuel, 0.0) + t * (1.0 - lox_frac)
-    return sum(spot_buy_cost(mids[c], t, c) for c, t in totals.items() if t > 0)
+    return load_fill_cost(mids, totals)
 
 
 def credit_cost(amount: float, ticks_held: int, compound: bool = True) -> float:
@@ -128,27 +140,54 @@ def compute_cluster_pflops(pass_bandwidth_kbps: float | None = None, junction_te
     return raw * pass_fraction
 
 
-def transmitter_mwh(node: str, gen_kw: float = 420.0, units: int = 1) -> float:
-    """MWh/tick beamed = kW x 8.64 h x orbital coupling x sunlit duty.
-    ASSUMPTION: the module's 420 kW generation is all beamable."""
+def transmitter_mwh(node: str, gen_kw: float = 420.0, units: int = 1,
+                    draw_kw: float = TRANSMITTER_DRAW_KW) -> float:
+    """MWh/tick beamed = (generation - the module's own draw) x 8.64 h x orbital coupling x sunlit duty.
+    ASSUMPTION: everything the module generates beyond its own 12 kW draw is beamable."""
     coupling = BEAM_COUPLING.get(node, 0.62 if node.startswith("leo") else 0.5)
-    return gen_kw / 1000.0 * SIM_HOURS_PER_TICK * coupling * sunlit_duty(node) * units
+    return max(0.0, gen_kw - draw_kw) / 1000.0 * SIM_HOURS_PER_TICK * coupling * sunlit_duty(node) * units
+
+
+def expected_ticks_alive(collision_risk_pct: float, ticks: float, horizon: float = RISK_HORIZON_TICKS) -> float:
+    """Expected operating ticks out of `ticks` under a constant debris hazard (see RISK_HORIZON_TICKS).
+    0% -> all of them; 100% is capped at 99.9% so it stays finite (~14 ticks at the default horizon)."""
+    p = min(max(collision_risk_pct, 0.0), 99.9) / 100.0
+    if p == 0.0 or ticks <= 0:
+        return max(0.0, ticks)
+    h = -math.log(1.0 - p) / horizon
+    return (1.0 - math.exp(-h * ticks)) / h
 
 
 def asset_case(name: str, sector: str, output: float, capex_usd: float, tick: int, world_supply: float,
-               our_supply: float = 0.0, cap: float | None = None, base: float | None = None) -> dict:
+               our_supply: float = 0.0, cap: float | None = None, base: float | None = None, *,
+               support_capex_usd: float = 0.0, collision_risk_pct: float = 0.0) -> dict:
     """Revenue/payback for adding `output` per tick. `world_supply` is the live tick_world_supply, which
-    already includes our current output (`our_supply`), so competitors' supply = world - ours."""
+    already includes our current output (`our_supply`), so competitors' supply = world - ours.
+
+    `revenue_per_tick` is the marginal gain: our total revenue after minus before, so the price drop on
+    what we already sell is counted (`gross_revenue_per_tick` is the new output x new price).
+    `capex_usd` is the module alone; `support_capex_usd` adds launch, frame, radiators and fuel, giving
+    `payback_ticks_full`. `collision_risk_pct` (catalog node) discounts revenue by expected lifetime."""
     cap = cap or q_cap(sector, tick)
     q_others = max(0.0, world_supply - our_supply)
     q_ours = our_supply + output
+    price_before = clearing_price(sector, our_supply + q_others, cap, base)
     price = clearing_price(sector, q_ours + q_others, cap, base)
-    rev = output * price
+    gross = output * price
+    rev = q_ours * price - our_supply * price_before
+    full_capex = capex_usd + support_capex_usd
     remaining = max(0, MATCH_TICKS - tick)
+    alive = expected_ticks_alive(collision_risk_pct, remaining)
     return {"asset": name, "sector": sector, "output_per_tick": output, "unit": MACRO[sector][3],
-            "price": price, "revenue_per_tick": rev, "capex_usd": capex_usd,
-            "payback_ticks": capex_usd / rev if rev > 0 else math.inf,
-            "revenue_to_match_end": rev * remaining, "ticks_remaining": remaining}
+            "price": price, "price_before": price_before, "gross_revenue_per_tick": gross,
+            "revenue_per_tick": rev, "cannibalised_per_tick": gross - rev,
+            "capex_usd": capex_usd, "full_capex_usd": full_capex,
+            "payback_ticks_module_only": capex_usd / rev if rev > 0 else math.inf,
+            "payback_ticks_full": full_capex / rev if rev > 0 else math.inf,
+            "revenue_to_match_end": rev * remaining, "ticks_remaining": remaining,
+            "collision_risk_pct": collision_risk_pct, "expected_ticks_alive": alive,
+            "risk_adjusted_revenue_to_end": rev * alive,
+            "risk_adjusted_net_to_end": rev * alive - full_capex}
 
 
 def supply_slope_per_tick(samples: list[tuple[int, float]]) -> float:
@@ -308,10 +347,9 @@ def power_thermal_budget(modules: dict[str, int], catalog_modules: list[dict], n
 def rank_spaceports(catalog: dict, target_node: str, stages: list[tuple[str, float]] | None = None,
                     usd_per_ms: float = 30.0, usd_per_wait_tick: float = 5_000.0) -> list[dict]:
     """Score spaceports for launches into an Earth shell: fill cost of the vehicle at that hub +
-    ascent-dv penalty (usd_per_ms) + expected weather wait. Default vehicle: Starter Lifter Mk-I shape
-    (methalox S1 / hydrolox S2); pass the real stage loads once known. Sites without price data are
+    ascent-dv penalty (usd_per_ms) + expected weather wait. Default vehicle: the full Starter Lifter
+    Mk-I load (MK1_LOAD_T); pass `stages` for another vehicle. Sites without price data are
     listed last with score None instead of being scored as free."""
-    stages = stages or [("methalox", 300.0), ("hydrolox", 60.0)]
     inc_target = astro.SHELL_INC[target_node]
     alt_km = 400.0 if target_node.startswith("leo") else {"sso_polar": 620.0, "meo_ring": 20200.0,
                                                             "geo_ring": 35786.0}.get(target_node, 400.0)
@@ -321,7 +359,7 @@ def rank_spaceports(catalog: dict, target_node: str, stages: list[tuple[str, flo
                                                            sp["max_azimuth_deg"], inc_target)
         dv_asc = astro_v_circ(alt_km) + 1650.0 - v_rot + dv_plane  # ESTIMATE; losses to calibrate
         mids = hub_mid_prices(catalog, sp["id"])
-        fill = vehicle_fill_cost(mids, stages) if mids else None
+        fill = None if not mids else (vehicle_fill_cost(mids, stages) if stages else load_fill_cost(mids, MK1_LOAD_T))
         p_clear = float(sp.get("base_clear_weather_prob") or 0.0)
         rows.append({"spaceport_id": sp["id"], "lat_deg": sp["lat_deg"], "azimuth_deg": az,
                      "v_rot_ms": v_rot, "dv_plane_ms": dv_plane, "ascent_dv_ms": dv_asc, "p_clear": p_clear,
@@ -352,29 +390,44 @@ def sectors_of(macro: dict) -> dict:
     return macro.get("sectors") or macro["macro_economy"]["sectors"]
 
 
-def money_plan(catalog: dict, macro: dict, our_supply: dict[str, float] | None = None) -> list[dict]:
-    """Revenue cases for the orbital money options at the live tick and live demand."""
+def node_collision_risk(catalog: dict) -> dict[str, float]:
+    """collision_risk_pct per node id from the public catalog."""
+    return {n["id"]: float(n.get("collision_risk_pct") or 0.0) for n in catalog.get("nodes", [])}
+
+
+def support_capex(catalog: dict, home_spaceport: str = "earth_andoya", radiators: int = 1) -> float:
+    """Cost to fly one module on its own: frame_orbital + radiators + a full Mk-I fill at the home hub.
+    Conservative (one launch per module); sharing a launch divides the fill cost."""
+    mods = {m["kind"]: m for m in catalog["modules"]}
+    mids = hub_mid_prices(catalog, home_spaceport)
+    fill = load_fill_cost(mids, MK1_LOAD_T) if mids else 0.0
+    return mods["frame_orbital"]["import_cost"] + radiators * mods["radiator"]["import_cost"] + fill
+
+
+def money_plan(catalog: dict, macro: dict, our_supply: dict[str, float] | None = None,
+               home_spaceport: str = "earth_andoya") -> list[dict]:
+    """Revenue cases for the orbital money options at the live tick, live demand and live debris."""
     tick = int(catalog["tick"])
     sectors = sectors_of(macro)
     ours = our_supply or {}
     mods = {m["kind"]: m for m in catalog["modules"]}
+    risk = node_collision_risk(catalog)
+    support = support_capex(catalog, home_spaceport)
+    tx = mods["solar_power_transmitter"]["import_cost"]
     cases = [
-        ("compute_cluster @ LEO (65% in pass)", "orbital_compute", compute_cluster_pflops(25_000, 300, 0.65),
-         mods["compute_cluster"]["import_cost"]),
-        ("compute_cluster (always in pass)", "orbital_compute", compute_cluster_pflops(25_000, 300, 1.0),
-         mods["compute_cluster"]["import_cost"]),
-        ("solar_power_transmitter @ geo_ring", "beamed_energy", transmitter_mwh("geo_ring"),
-         mods["solar_power_transmitter"]["import_cost"]),
-        ("solar_power_transmitter @ sso_polar", "beamed_energy", transmitter_mwh("sso_polar"),
-         mods["solar_power_transmitter"]["import_cost"]),
-        ("solar_power_transmitter @ leo_return", "beamed_energy", transmitter_mwh("leo_return"),
-         mods["solar_power_transmitter"]["import_cost"]),
+        ("compute_cluster @ leo_return (65% in pass)", "leo_return", "orbital_compute",
+         compute_cluster_pflops(25_000, 300, 0.65), mods["compute_cluster"]["import_cost"]),
+        ("solar_power_transmitter @ geo_ring", "geo_ring", "beamed_energy", transmitter_mwh("geo_ring"), tx),
+        ("solar_power_transmitter @ meo_ring", "meo_ring", "beamed_energy", transmitter_mwh("meo_ring"), tx),
+        ("solar_power_transmitter @ sso_polar", "sso_polar", "beamed_energy", transmitter_mwh("sso_polar"), tx),
+        ("solar_power_transmitter @ leo_return", "leo_return", "beamed_energy", transmitter_mwh("leo_return"), tx),
     ]
     out = []
-    for name, sector, output, capex in cases:
+    for name, node, sector, output, capex in cases:
         s = sectors[sector]
         out.append(asset_case(name, sector, output, capex, tick, s["tick_world_supply"], ours.get(sector, 0.0),
-                              cap=s["demand_capacity"], base=s["base_price_usd"]))
+                              cap=s["demand_capacity"], base=s["base_price_usd"],
+                              support_capex_usd=support, collision_risk_pct=risk.get(node, 0.0)))
     return out
 
 
@@ -395,10 +448,14 @@ def _main(argv: list[str] | None = None) -> None:
     for s, v in (macro.get("sectors") or {}).items():
         print(f"  {s:22s} world {v['tick_world_supply']:7.1f} / cap {v['demand_capacity']:6.1f}  "
               f"price {v['clearing_price_usd']:>10,.0f}")
-    print("\nRevenue per asset (module import cost only; add launch, frame, power and thermal support):")
+    print("\nRevenue per asset (payback: module only / with frame, radiator and a full Mk-I fill;"
+          " risk-adjusted uses the catalog's collision_risk_pct):")
     for c in money_plan(cat, macro):
-        print(f"  {c['asset']:38s} {c['output_per_tick']:5.2f} {c['unit']:10s} ${c['revenue_per_tick']:>7,.0f}/tick"
-              f"  payback {c['payback_ticks']:6.1f} ticks  to end ${c['revenue_to_match_end'] / 1e6:5.1f}M")
+        print(f"  {c['asset']:44s} {c['output_per_tick']:5.2f} {c['unit']:10s} ${c['revenue_per_tick']:>7,.0f}/tick"
+              f"  capex ${c['capex_usd'] / 1e3:4.0f}k / ${c['full_capex_usd'] / 1e3:4.0f}k"
+              f"  payback {c['payback_ticks_module_only']:5.0f} / {c['payback_ticks_full']:5.0f} ticks"
+              f"  risk {c['collision_risk_pct']:5.1f}%  life {c['expected_ticks_alive']:5.0f} ticks"
+              f"  net to end ${c['risk_adjusted_net_to_end'] / 1e6:6.2f}M")
     samples = record_macro_sample(a.samples, macro)
     tick = int(cat["tick"])
     print(f"\nForecast to match end ({len(samples)} macro samples in {a.samples}; supply trend is linear):")
@@ -407,9 +464,9 @@ def _main(argv: list[str] | None = None) -> None:
         slope = supply_slope_per_tick([(r["tick"], r["supply"][c["sector"]]) for r in samples])
         f = revenue_forecast(c["sector"], c["output_per_tick"], tick, s["tick_world_supply"], s["demand_capacity"],
                              slope, base=s["base_price_usd"])
-        print(f"  {c['asset']:38s} supply {slope:+6.3f}/tick  to end ${f['revenue_usd'] / 1e6:5.1f}M"
+        print(f"  {c['asset']:44s} supply {slope:+6.3f}/tick  to end ${f['revenue_usd'] / 1e6:5.1f}M"
               f"  price now ${c['price']:,.0f} -> end ${f['price_at_end']:,.0f}")
-    print(f"\nSpaceports for {a.target} (Mk-I shape methalox/hydrolox fill, dv and weather):")
+    print(f"\nSpaceports for {a.target} (full Mk-I fill, dv and weather):")
     for r in rank_spaceports(cat, a.target)[: a.top]:
         fill = f"${r['fill_cost_usd']:,.0f}" if r["fill_cost_usd"] is not None else "n/a"
         print(f"  {r['spaceport_id']:24s} az {r['azimuth_deg']:6.1f}  dv {r['ascent_dv_ms']:5.0f}  "
