@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Block pushes that update main. Enable with: git config core.hooksPath .githooks
+set -euo pipefail
+
+blocked=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main|refs/heads/master)
+      if [ "${ALLOW_MAIN_PUSH:-0}" != "1" ]; then
+        echo "BLOCKED: pushing to $remote_ref is disabled. Push a branch and open a pull request." >&2
+        blocked=1
+      fi
+      ;;
+  esac
+done
+
+if [ "$blocked" -ne 0 ]; then
+  cat >&2 <<'EOF'
+
+Push your branch instead:
+
+    git push -u origin "$(git rev-parse --abbrev-ref HEAD)"
+
+Emergency override (use sparingly): ALLOW_MAIN_PUSH=1 git push ...
+EOF
+  exit 1
+fi
