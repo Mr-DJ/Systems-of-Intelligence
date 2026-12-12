@@ -48,7 +48,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import dispatcher, market
+from . import dispatcher, lessons, market
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MODEL = "claude-fable-5-2"
@@ -84,7 +84,9 @@ propose game actions, use only the action kinds named in the snapshot, or leave 
 
 Two deterministic watches are in the snapshot. `snapshot_fees`: metered pulls of company telemetry/state inferred from tick-to-tick cash drops that no action receipt explains (the pulse has no fee counter). Per /docs/protocol, compact telemetry pulls beyond 2 per 16 ticks cost $150-$5,000 each and full state pulls beyond 1 per 32 ticks cost $2,500-$25,000; the team's recorder uses the free stream, so any drain is waste to stop (charges_per_16_ticks, avg_charge_usd, drain_per_tick_usd, projected_loss_to_end_usd). `debris`: public catalog collision_risk_pct and orbital_debris_t at the nodes holding our assemblies or inbound transits (`our_nodes`), at the candidate shells (`targets`), and recent orbital impacts. The rules do not say how collision_risk_pct becomes a loss probability, so do not invent one: treat any node at or above 50% as "do not send hardware", say so, and prefer shells below it. Forecasts carry `target_node` and `do_not_send_hardware`; a forecast for an unsafe shell is not a reason to launch. `reach`: what our current rocket can carry to each Earth shell from the home spaceport, from a model calibrated to two server stand runs (`max_payload_t`, `carries_a_station`); forecasts repeat it as `current_lifter_max_payload_t`. Never recommend sending a station to a shell listed in `unreachable_with_a_station` with the current rocket: say that it needs a new vehicle design first, which is a separate cost and risk. When `reach` is null the model is not installed; say that reachability is unknown rather than assuming it.
 
-`our_directives`: our own recent proposals with the governor's `status` and `verdict`; `state` is rejected, done, failed or needs_person (waiting for a team member). Learn from them: do not propose a rejected action list again unchanged (an identical action list is the same directive and is ignored), and fix the reason given in the verdict instead. `rfps`: public requests for proposals still open for bids (`open_for_bids`, with payout_usd ceiling, requirement fields, release/bid-deadline/delivery-deadline ticks, bid_count and whether we bid) and counts of closed ones. Only numbers, ids and enumerated fields are given; RFP titles and anything written by other teams are deliberately left out, so do not guess at them. A bid (submit_rfp_bid, 35-100% of the payout ceiling) escrows a 10% bond and commits us to deliver by deadline_tick: recommend one only if our hardware can meet the requirement in time, and mark it as needing team approval."""
+`our_directives`: our own recent proposals with the governor's `status` and `verdict`; `state` is rejected, done, failed or needs_person (waiting for a team member). Learn from them: do not propose a rejected action list again unchanged (an identical action list is the same directive and is ignored), and fix the reason given in the verdict instead. `rfps`: public requests for proposals still open for bids (`open_for_bids`, with payout_usd ceiling, requirement fields, release/bid-deadline/delivery-deadline ticks, bid_count and whether we bid) and counts of closed ones. Only numbers, ids and enumerated fields are given; RFP titles and anything written by other teams are deliberately left out, so do not guess at them. A bid (submit_rfp_bid, 35-100% of the payout ceiling) escrows a 10% bond and commits us to deliver by deadline_tick: recommend one only if our hardware can meet the requirement in time, and mark it as needing team approval.
+
+`lessons`: rules our own code derived from recorded outcomes (refused actions, faults, losses, flight results), newest first. Every proposal must respect them, or say explicitly why a lesson does not apply."""
 
 OUTPUT_SCHEMA = {
     "type": "object",
@@ -541,6 +543,8 @@ def situation(conn, macro: dict | None, samples: list[dict] | None = None, catal
             "ORDER BY tick DESC LIMIT 5")]
     if "directives" in t:
         s["our_directives"] = our_directives(conn)
+    if "decisions" in t:
+        s["lessons"] = lessons.recent(conn)
     if rfps:
         v = rfp_view(rfps, s.get("tick"))
         if v is not None:
@@ -695,6 +699,16 @@ async def ask_claude(client, s: dict, model: str) -> dict:
 
 
 # --------------------------------------------------------------------------- writes
+def learn(conn) -> int:
+    """Record new lessons from recorded outcomes (lessons.py). Never raises: a bad row must not break a step."""
+    try:
+        return lessons.record(conn, lessons.extract(conn))
+    except Exception as e:  # noqa: BLE001
+        print(json.dumps({"service": "strategist", "event": "lessons_error", "error": f"{type(e).__name__}: {e}"[:300]}),
+              flush=True)
+        return 0
+
+
 def log_decision(conn, tick: int | None, kind: str, message: str, ref: str | None = None) -> None:
     conn.execute("INSERT INTO decisions (tick, actor, kind, ref, message) VALUES (?,?,?,?,?)",
                  (tick, ACTOR, kind, ref, message[:4000]))
@@ -937,6 +951,7 @@ class Strategist:
         await self.refresh_catalog(now, catalog)
         await self.refresh_rfps(now, rfps)
         samples = market.record_macro_sample(self.samples_path, macro) if (macro and self.samples_path) else []
+        await asyncio.to_thread(learn, self.conn)
         s = await asyncio.to_thread(situation, self.conn, macro, samples, self.catalog,
                                     self.catalog_meta(now) if self.catalog else None,
                                     self.rfps, self.rfps_meta(now) if self.rfps else None)
