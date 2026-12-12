@@ -122,7 +122,7 @@ def test_a_directive_is_done_when_its_receipts_are_ok(db, spec, stream):
 def test_a_failed_directive_keeps_the_reason_and_is_never_resent(db, spec, stream):
     d = run_to_receipt(db, spec, stream, ok=False)
     assert db.execute("SELECT status, verdict FROM directives WHERE id = ?", (d,)).fetchone()[:] == \
-        ("failed", "failed: no lox in inventory")
+        ("failed", "failed: no such order")
     assert daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), {**RICH, "tick": 12}, armed=True) == []
     assert db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 1
 
