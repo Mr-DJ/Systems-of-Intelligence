@@ -70,7 +70,7 @@ estimate. The team has decided not to spend money or launch until the cause of e
 respect that, and mark any move that costs money as needing team approval. Never invent action fields: if you \
 propose game actions, use only the action kinds named in the snapshot, or leave actions empty.
 
-Two deterministic watches are in the snapshot. `snapshot_fees`: metered pulls of company telemetry/state inferred from tick-to-tick cash drops that no action receipt explains (the pulse has no fee counter). Per /docs/protocol, compact telemetry pulls beyond 2 per 16 ticks cost $150-$5,000 each and full state pulls beyond 1 per 32 ticks cost $2,500-$25,000; the team's recorder uses the free stream, so any drain is waste to stop (charges_per_16_ticks, avg_charge_usd, drain_per_tick_usd, projected_loss_to_end_usd). `debris`: public catalog collision_risk_pct and orbital_debris_t at the nodes holding our assemblies or inbound transits (`our_nodes`), at the candidate shells (`targets`), and recent orbital impacts. The rules do not say how collision_risk_pct becomes a loss probability, so do not invent one: treat any node at or above 50% as "do not send hardware", say so, and prefer shells below it. Forecasts carry `target_node` and `do_not_send_hardware`; a forecast for an unsafe shell is not a reason to launch."""
+Two deterministic watches are in the snapshot. `snapshot_fees`: metered pulls of company telemetry/state inferred from tick-to-tick cash drops that no action receipt explains (the pulse has no fee counter). Per /docs/protocol, compact telemetry pulls beyond 2 per 16 ticks cost $150-$5,000 each and full state pulls beyond 1 per 32 ticks cost $2,500-$25,000; the team's recorder uses the free stream, so any drain is waste to stop (charges_per_16_ticks, avg_charge_usd, drain_per_tick_usd, projected_loss_to_end_usd). `debris`: public catalog collision_risk_pct and orbital_debris_t at the nodes holding our assemblies or inbound transits (`our_nodes`), at the candidate shells (`targets`), and recent orbital impacts. The rules do not say how collision_risk_pct becomes a loss probability, so do not invent one: treat any node at or above 50% as "do not send hardware", say so, and prefer shells below it. Forecasts carry `target_node` and `do_not_send_hardware`; a forecast for an unsafe shell is not a reason to launch. `reach`: what our current rocket can carry to each Earth shell from the home spaceport, from a model calibrated to two server stand runs (`max_payload_t`, `carries_a_station`); forecasts repeat it as `current_lifter_max_payload_t`. Never recommend sending a station to a shell listed in `unreachable_with_a_station` with the current rocket: say that it needs a new vehicle design first, which is a separate cost and risk. When `reach` is null the model is not installed; say that reachability is unknown rather than assuming it."""
 
 OUTPUT_SCHEMA = {
     "type": "object",
@@ -328,6 +328,30 @@ def debris_alerts(view: dict, prev_bands: dict[str, int]) -> tuple[list[tuple[st
     return out, bands
 
 
+MIN_STATION_T = 6.8  # lightest useful station: one transmitter with radiator and battery (issue #54)
+
+
+def reach_view(catalog: dict, spaceport_id: str | None) -> dict | None:
+    """What the Starter Lifter Mk-I can carry to each Earth shell from our home spaceport, from astro.py's
+    reach model calibrated to the stand runs (PR #52). None when that model or the spaceport is missing."""
+    from ground_segment import astro
+    if not all(hasattr(astro, f) for f in ("reach_table", "shell_collision_risk", "shell_planes", "orbit_dv_left_ms")):
+        return None
+    sp = {p["id"]: p for p in catalog.get("earth_spaceports") or []}.get(spaceport_id or "")
+    if not sp:
+        return None
+    try:
+        rows = astro.reach_table(sp["lat_deg"], sp["min_azimuth_deg"], sp["max_azimuth_deg"],
+                                 risk=astro.shell_collision_risk(catalog), planes=astro.shell_planes(catalog))
+    except Exception:  # a model error must not stop the status line
+        return None
+    shells = {r["shell"]: {"dv_needed_after_parking_ms": round(r["dv_need_ms"]), "max_payload_t": round(r["max_payload_t"], 1),
+                           "via": r.get("via"), "carries_a_station": r["max_payload_t"] >= MIN_STATION_T}
+              for r in rows}
+    return {"vehicle": "Starter Lifter Mk-I", "spaceport": sp["id"], "min_station_t": MIN_STATION_T, "shells": shells,
+            "unreachable_with_a_station": sorted(n for n, r in shells.items() if not r["carries_a_station"])}
+
+
 def situation(conn, macro: dict | None, samples: list[dict] | None = None, catalog: dict | None = None,
               catalog_meta: dict | None = None) -> dict:
     """Deterministic snapshot: cash trend, revenue counters, assemblies, recent receipts/flights, market,
@@ -355,6 +379,7 @@ def situation(conn, macro: dict | None, samples: list[dict] | None = None, catal
     if catalog:
         raw = (pulses[-1].get("assemblies") or []) if pulses else []
         s["debris"] = {**debris_view(catalog, raw, inbound_transits(conn, raw)), **(catalog_meta or {})}
+        s["reach"] = reach_view(catalog, pulses[-1].get("home_spaceport_id") if pulses else None)
     t = _tables(conn)
     if "action_receipts" in t:
         # seq restarts with each stream epoch: read the current epoch only, or old rows hide new receipts.
@@ -389,7 +414,9 @@ def situation(conn, macro: dict | None, samples: list[dict] | None = None, catal
             fc[label] = {"revenue_to_end_usd": round(f["revenue_usd"]), "price_at_end": round(f["price_at_end"], 2),
                          "rival_supply_growth_per_tick": round(slope, 4), "target_node": node,
                          "collision_risk_pct": (risk.get(node) or {}).get("risk_pct"),
-                         "do_not_send_hardware": (risk.get(node) or {}).get("do_not_send_hardware")}
+                         "do_not_send_hardware": (risk.get(node) or {}).get("do_not_send_hardware"),
+                         "current_lifter_max_payload_t": ((((s.get("reach") or {}).get("shells") or {}).get(node) or {})
+                                                          .get("max_payload_t"))}
         s["forecasts"] = fc
     return s
 
@@ -414,6 +441,10 @@ def deterministic_read(s: dict) -> str:
                      f"~${fee['avg_charge_usd']:,.0f} = ${fee['drain_per_tick_usd']:,.0f}/tick "
                      f"(~${fee['projected_loss_to_end_usd']:,.0f} by match end)")
     parts.extend(debris_read(s.get("debris")))
+    reach = s.get("reach")
+    if reach and reach["unreachable_with_a_station"]:
+        parts.append(f"{reach['vehicle']} cannot carry a station (>= {reach['min_station_t']} t) to: "
+                     + ", ".join(reach["unreachable_with_a_station"]))
     return "; ".join(parts)
 
 
