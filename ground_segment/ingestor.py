@@ -4,6 +4,7 @@ Based on the event cookbook (cookbooks/stream-ingestor). Run:  .venv/bin/python 
 Needs SPACERACE_API_URL and SPACERACE_API_TOKEN in the environment (or .env).
 """
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
@@ -120,6 +121,75 @@ def _store_derived(conn: sqlite3.Connection, epoch: int, seq: int, tick: int, ki
         )
 
 
+# ---------------------------------------------------------------- flight-stand runs
+# Large per-step lists in a stand response; dropped from the stored copy (their lengths are kept).
+STAND_BULKY_KEYS = ("telemetry", "booster_telemetry")
+
+
+def source_sha256(source: str | bytes) -> str:
+    """sha256 of a program's source exactly as uploaded (text is hashed as UTF-8)."""
+    return hashlib.sha256(source.encode() if isinstance(source, str) else source).hexdigest()
+
+
+def record_stand_run(conn: sqlite3.Connection, request: dict, response: dict, source: str | bytes | None = None, *,
+                     program_id: str | None = None, tick: int | None = None, source_path: str | None = None) -> str:
+    """Store one flight-stand result and return its run_id. Safe to call twice with the same result.
+
+    `request` is the body sent to POST /v1/company/test-stand/flight and `response` is what came back.
+    Pass `source` (the program text that flew) whenever it is known: the hash is what lets the launch gate
+    check that the program a mission binds is the one that was qualified.
+    """
+    slim = {k: v for k, v in response.items() if k not in STAND_BULKY_KEYS}
+    slim.update({f"{k}_len": len(response[k]) for k in STAND_BULKY_KEYS if isinstance(response.get(k), list)})
+    digest = hashlib.sha256(json.dumps([request, slim], sort_keys=True, default=str).encode()).hexdigest()
+    run_id = str(response.get("id") or response.get("flight_id") or f"stand-{digest[:16]}")
+    payload = request.get("payload_mass_t", request.get("payload_t"))
+    with conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO stand_runs (run_id, tick, blueprint_id, program_id, source_sha256, source_bytes,
+               source_path, phase, spaceport_id, launch_azimuth_deg, payload_t, outcome, diagnostic,
+               achieved_apoapsis_m, achieved_periapsis_m, propellant_remaining_t, fee_charged_usd,
+               request_json, response_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (run_id, tick if tick is not None else response.get("tick"), request.get("blueprint_id"),
+             program_id or request.get("program_id"),
+             source_sha256(source) if source is not None else None,
+             len(source.encode() if isinstance(source, str) else source) if source is not None else None,
+             source_path, response.get("phase", request.get("phase")),
+             response.get("spaceport_id", request.get("spaceport_id")),
+             response.get("launch_azimuth_deg", request.get("launch_azimuth_deg")),
+             0.0 if payload is None else float(payload),
+             str(response.get("outcome", "unknown")), response.get("diagnostic"),
+             response.get("achieved_apoapsis_m"), response.get("achieved_periapsis_m"),
+             response.get("propellant_remaining_t"), response.get("fee_charged_usd"),
+             json.dumps(request, sort_keys=True, default=str), json.dumps(slim, sort_keys=True, default=str)),
+        )
+    return run_id
+
+
+def _stand_run_cli(argv: list[str]) -> None:
+    """python -m ground_segment.ingestor stand-run --request req.json --response resp.json
+           [--source flight_sw/x.py] [--program-id gnc-N] [--tick N] [--db PATH]
+    Records one stand result (free: it only writes to the local DB) and prints the stored row."""
+    import argparse
+    ap = argparse.ArgumentParser(prog="python -m ground_segment.ingestor stand-run")
+    ap.add_argument("--request", required=True, help="JSON file: the body sent to the stand")
+    ap.add_argument("--response", required=True, help="JSON file: the stand's reply")
+    ap.add_argument("--source", help="the program file that flew; its sha256 is stored")
+    ap.add_argument("--program-id", help="gnc-* id, when the run used an uploaded program")
+    ap.add_argument("--tick", type=int, help="game tick of the run")
+    ap.add_argument("--db", default=None, help="default: DB_PATH or ground_segment.db")
+    a = ap.parse_args(argv)
+    load_env()
+    conn = open_db(a.db or os.environ.get("DB_PATH", str(ROOT / "ground_segment.db")))
+    source = Path(a.source).read_bytes() if a.source else None
+    run_id = record_stand_run(conn, json.loads(Path(a.request).read_text()), json.loads(Path(a.response).read_text()),
+                              source, program_id=a.program_id, tick=a.tick, source_path=a.source)
+    row = conn.execute("SELECT run_id, tick, blueprint_id, program_id, source_sha256, source_bytes, spaceport_id, "
+                       "launch_azimuth_deg, payload_t, outcome, diagnostic, fee_charged_usd FROM stand_runs "
+                       "WHERE run_id = ?", (run_id,)).fetchone()
+    print(json.dumps(dict(row), indent=1))
+
+
 async def backfill_http(client: httpx.AsyncClient, api: str, conn, epoch: int, after_seq: int) -> int:
     cursor = after_seq
     while True:
@@ -178,4 +248,8 @@ async def run_ingestor() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_ingestor())
+    import sys
+    if sys.argv[1:2] == ["stand-run"]:
+        _stand_run_cli(sys.argv[2:])
+    else:
+        asyncio.run(run_ingestor())

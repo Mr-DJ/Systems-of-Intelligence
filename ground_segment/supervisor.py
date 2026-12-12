@@ -71,6 +71,10 @@ def status() -> dict:
             out["cash_trend"] = cash_trend(conn.execute(
                 "SELECT tick, json_extract(payload_json, '$.cash') FROM stream_packets WHERE kind='telemetry_pulse' "
                 "AND stream_epoch = ? ORDER BY seq DESC LIMIT ?", (row[0], TREND_PULSES)).fetchall())
+        out["recent_stand_runs"] = [dict(zip(("run_id", "tick", "program_id", "source_sha256", "payload_t", "outcome",
+                                               "diagnostic"), r)) for r in conn.execute(
+            "SELECT run_id, tick, program_id, substr(source_sha256, 1, 16), payload_t, outcome, "
+            "substr(diagnostic, 1, 200) FROM stand_runs ORDER BY recorded_at DESC, rowid DESC LIMIT 3")]
         flights = conn.execute("SELECT flight_id, phase, outcome, diagnostic FROM flight_logs "
                                "ORDER BY tick DESC LIMIT 5").fetchall()
         conn.close()
