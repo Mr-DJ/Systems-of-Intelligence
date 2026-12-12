@@ -28,6 +28,13 @@ Environment (all optional):
   GEO_CAMPAIGN_SATELLITE_PROGRAM   edge-45218 step_site bound to every deployed satellite (site_power_beam_v4)
   GEO_CAMPAIGN_MAX_PROBE_ROUNDS    6          probe rounds per kit count before one kit is left at the stopover
   GEO_CAMPAIGN_PICKUP_STRANDED     1          carry kits stranded at the stopover by earlier missions to GEO
+Repair spares (off-Earth robotic repair needs 0.78 t structural_parts + 0.15 t avionics at the node):
+  GEO_CAMPAIGN_CARGO_AVIONICS_T    2.0        avionics bought at the pad and flown to the destination as
+                                              launch_transit `cargo` (0 = off). Optional: a refused buy, a lack
+                                              of cash or a launch/probe shortfall drops the cargo, never the launch
+  GEO_CAMPAIGN_CARGO_MISSIONS      2          missions (in this state file) that carry spares, at most
+  GEO_CAMPAIGN_CARGO_AVIONICS_MIN_GEO_T 4.0   no more spares once telemetry shows this much avionics at the
+                                              destination (unknown inventory: only CARGO_MISSIONS applies)
 Risk gate, checked before a mission is STARTED (never mid-mission); it fails closed when market data is stale:
   GEO_CAMPAIGN_MIN_PRICE_USD       150        beamed_energy clearing price ($/MWh) below which no mission starts (0 = off)
   GEO_CAMPAIGN_MAX_RISK_PCT        40         destination collision_risk_pct above which no mission starts (100 = off)
@@ -55,6 +62,7 @@ Design: a PURE decision core (`next_actions`, `apply_results`, `recover`) on a J
     outcome is recovered from compact telemetry by the mission's unique labels;
   * a paid step is never repeated under a new key unless its result was a refusal. Launch shortfalls are
     topped up by exactly what the server says is missing (+1 t).
+Steps per mission: build, fuel, spares (optional avionics buy), bind, launch, probe, deploy, finalize.
 Missions: PLANNED -> BUILT -> FUELED -> LAUNCHED -> AT_STOPOVER -> DEPARTED -> DEPLOYED -> DONE, or FAILED
 with a reason. Two FAILED missions in a row halt the campaign. One mission is active at a time.
 
@@ -92,6 +100,7 @@ MAX_TOPUPS = 4
 MAX_FREE_RETRIES = 8          # bind / deploy / finalize retries (free actions)
 MAX_CREDIT_ATTEMPTS = 3
 SPOT_SPARE_T = 0.5
+AVIONICS_EST_USD_PER_T = 36_000.0  # catalog base price 24,000 $/t, +50% for spot slippage; cash gate only
 TOPUP_EXTRA_T = 1.0
 UNARMED_LOG_EVERY_S = 600.0
 
@@ -126,6 +135,9 @@ class Config:
     satellite_program: str = "edge-45218"  # site_power_beam_v4: SEU scrub, storm shed, cold soak (#120)
     max_probe_rounds_full: int = 6
     pickup_stranded: bool = True
+    cargo_avionics_t: float = 2.0     # repair spares flown to the destination (0 = off)
+    cargo_missions: int = 2           # missions that carry spares, at most
+    cargo_avionics_min_geo_t: float = 4.0  # stop once the destination is known to hold this much avionics
     min_price_usd: float = 0.0        # the dataclass defaults leave the gate off; from_env turns it on
     max_risk_pct: float = 100.0
     max_price_drop_pct: float = 0.0
@@ -177,6 +189,9 @@ class Config:
             satellite_program=get("SATELLITE_PROGRAM", cls.satellite_program),
             max_probe_rounds_full=get("MAX_PROBE_ROUNDS", cls.max_probe_rounds_full, int),
             pickup_stranded=get("PICKUP_STRANDED", "1") == "1",
+            cargo_avionics_t=get("CARGO_AVIONICS_T", cls.cargo_avionics_t, float),
+            cargo_missions=get("CARGO_MISSIONS", cls.cargo_missions, int),
+            cargo_avionics_min_geo_t=get("CARGO_AVIONICS_MIN_GEO_T", cls.cargo_avionics_min_geo_t, float),
             min_price_usd=get("MIN_PRICE_USD", 150.0, float), max_risk_pct=get("MAX_RISK_PCT", 40.0, float),
             max_price_drop_pct=get("MAX_PRICE_DROP_PCT", 30.0, float),
             min_payback_ratio=get("MIN_PAYBACK_RATIO", 1.5, float),
@@ -191,6 +206,8 @@ class Config:
         )
         if cfg.kits_per_mission < 0 or cfg.max_missions < 0 or cfg.max_probe_rounds_full < 1:
             raise ValueError("KITS_PER_MISSION/MAX_MISSIONS must be >= 0 and MAX_PROBE_ROUNDS >= 1")
+        if cfg.cargo_avionics_t < 0 or cfg.cargo_avionics_t > dispatcher.MAX_SPOT_TRADE_T or cfg.cargo_missions < 0:
+            raise ValueError("CARGO_AVIONICS_T must be in [0, 500] t and CARGO_MISSIONS >= 0")
         return cfg
 
 
@@ -250,7 +267,7 @@ def _new_mission(no: int, cfg: Config) -> dict:
             "kit_ids": {}, "carry": [], "picked_up": [], "bound": False, "topup": None, "topups": 0, "scrubs": 0,
             "launch_tick": None, "arrive_tick": None, "eta_tick": None, "wait_since": None, "rounds_at_count": 0,
             "sats": {}, "sat_bound": [], "deployed_kits": [], "need_sat_ids": False, "build_tick": None,
-            "deploy_tick": None, "stopover": cfg.stopover, "scrapped": False, "fail_reason": None, "warnings": [], "history": []}
+            "deploy_tick": None, "spares_done": False, "cargo_t": 0.0, "stopover": cfg.stopover, "scrapped": False, "fail_reason": None, "warnings": [], "history": []}
 
 
 def _key(m: dict, step: str) -> str:
@@ -562,7 +579,51 @@ def _plan_built(s, m, snap, cfg, tick):
     return _post(m, "fuel", acts)
 
 
+def _cargo(m) -> dict | None:
+    t = float(m.get("cargo_t") or 0.0)
+    return {"avionics": t} if t > 0 else None
+
+
+def _plan_spares(s, m, snap, cfg, tick):
+    """The optional avionics buy, or None (decided: carry what the pad already holds, or nothing). Never
+    blocks the launch: every reason to skip just sets spares_done."""
+    want = float(cfg.cargo_avionics_t)
+    why = None
+    carried = sum(1 for x in s["missions"] if x is not m and float(x.get("cargo_t") or 0.0) > 0)
+    tel = _fresh_telemetry(snap, tick - TELEMETRY_FRESH_TICKS)  # no extra (metered) pull for an optional step
+    invs = (tel or {}).get("inventories") or {}
+    at_dest = (invs.get(cfg.destination) or {}).get("avionics")
+    at_pad = float((invs.get(cfg.spaceport) or {}).get("avionics") or 0.0)
+    if want <= 0:
+        why = "spares off"
+    elif carried >= cfg.cargo_missions:
+        why = f"{carried} missions already carried spares"
+    elif isinstance(at_dest, (int, float)) and at_dest >= cfg.cargo_avionics_min_geo_t:
+        why = f"{at_dest:.2f} t avionics already at {cfg.destination}"
+    buy = 0.0 if why else max(0.0, math.ceil((want - at_pad) * 100) / 100.0)
+    if not why and buy > 0:
+        avail = float(snap.get("cash_usd") or 0.0) - cfg.cash_reserve_usd
+        if avail < buy * AVIONICS_EST_USD_PER_T:
+            why = f"cash short for spares: {avail:.0f} above reserve"
+    m["spares_done"] = True
+    if why:
+        _emit(s, "spares_skipped", mission=m["no"], reason=why, tick=tick)
+        return None
+    if buy <= 0:
+        m["cargo_t"] = want
+        _emit(s, "spares_from_pad", mission=m["no"], tonnes=want, tick=tick)
+        return None
+    m["spares_done"] = False  # set by the result
+    m["spares_planned_t"] = want
+    return _post(m, "spares", [{"kind": "spot_trade", "node_id": cfg.spaceport, "commodity": "avionics",
+                                "delta_tonnes": buy}])
+
+
 def _plan_fueled(s, m, snap, cfg, tick):
+    if not m.get("spares_done", True):
+        d = _plan_spares(s, m, snap, cfg, tick)
+        if d is not None:
+            return d
     if not m["bound"]:
         return _post(m, "bind", [
             {"kind": "bind_flight_software", "assembly_id": m["rocket_id"], "phase": "ascent",
@@ -581,6 +642,8 @@ def _plan_fueled(s, m, snap, cfg, tick):
     kits = [m["kit_ids"][label] for label in m["kit_labels"] if label in m["kit_ids"]]
     if kits:
         launch["kits"] = kits
+    if _cargo(m):
+        launch["cargo"] = _cargo(m)
     return _post(m, "launch", [launch])
 
 
@@ -621,6 +684,9 @@ def _plan_at_stopover(s, m, snap, cfg, tick):
         return None
     acts = [{"kind": "launch_transit", "assembly_id": m["rocket_id"], "destination_node": cfg.destination,
              "tof_hours": float(tof), "transfer_mode": mode, "kits": list(m["carry"])} for mode, tof in cfg.candidates]
+    if _cargo(m):
+        for a in acts:
+            a["cargo"] = _cargo(m)
     return _post(m, "probe", acts)
 
 
@@ -787,6 +853,23 @@ def _apply_topup(s, m, p, results, tick, cfg):
     _bump(m, "topup")
 
 
+def _apply_spares(s, m, p, results, tick, cfg):
+    m["spares_done"] = True
+    if results[0].get("ok"):
+        m["cargo_t"] = float(m.get("spares_planned_t") or cfg.cargo_avionics_t)
+    else:  # optional: the mission goes on without cargo
+        m["cargo_t"] = 0.0
+        m["warnings"].append(f"spares buy refused, flying without cargo: {str(results[0].get('summary'))[:120]}")
+        _emit(s, "spares_refused", level="WARNING", mission=m["no"], summary=str(results[0].get("summary"))[:200],
+              tick=tick)
+
+
+def _drop_cargo(s, m, tick, why):
+    _emit(s, "cargo_dropped", level="WARNING", mission=m["no"], tonnes=m.get("cargo_t"), reason=why[:200], tick=tick)
+    m["warnings"].append(f"cargo dropped: {why[:120]}")
+    m["cargo_t"] = 0.0
+
+
 def _apply_launch(s, m, p, results, tick, cfg):
     r = results[0]
     summary = str(r.get("summary") or "")
@@ -804,6 +887,11 @@ def _apply_launch(s, m, p, results, tick, cfg):
         return
     _bump(m, "launch")
     need = _NEED.search(summary)
+    low = summary.lower()
+    cargo_issue = (need.group(1).lower() not in cfg.fuel) if need else ("cargo" in low or "avionics" in low)
+    if _cargo(m) and cargo_issue:
+        _drop_cargo(s, m, tick, summary)  # the spares never block a launch: retry without them
+        return
     if need and need.group(2) == cfg.spaceport:
         c, t = need.group(1).lower(), float(need.group(3))
         cap = float(cfg.fuel.get(c, 0.0)) + TOPUP_EXTRA_T
@@ -839,12 +927,20 @@ def _apply_probe(s, m, p, results, tick, cfg):
     if any(_HEALTH.search(x) for x in summaries):
         _fail(s, m, tick, "stage health too low for transit")
         return
+    cargo_refusal = next((x for x in summaries if "avionics" in x.lower() or "cargo" in x.lower()), None)
+    if _cargo(m) and cargo_refusal:
+        _drop_cargo(s, m, tick, cargo_refusal)  # retried without cargo next round; the round does not count
+        return
     shortfalls = [float(n.group(3)) for n in (_NEED.search(x) for x in summaries) if n]
     if not shortfalls:
         _fail(s, m, tick, f"probe refused for an unexpected reason: {summaries[0][:200] if summaries else 'none'}")
         return
     m["best_shortfall_t"] = min(shortfalls)
     m["rounds_at_count"] += 1
+    if m["rounds_at_count"] >= cfg.max_probe_rounds_full and _cargo(m):
+        m["rounds_at_count"] = 0  # lighten by the spares before leaving a (revenue-earning) kit behind
+        _drop_cargo(s, m, tick, f"no GEO departure with cargo; best shortfall {m['best_shortfall_t']} t")
+        return
     if m["rounds_at_count"] >= cfg.max_probe_rounds_full:
         m["rounds_at_count"] = 0
         dropped = m["carry"].pop()
@@ -881,8 +977,8 @@ def _apply_finalize(s, m, p, results, tick, cfg):
 
 
 _APPLY = {"credit": _apply_credit, "build": _apply_build, "fuel": _apply_fuel, "bind": _apply_bind,
-          "topup": _apply_topup, "launch": _apply_launch, "probe": _apply_probe, "deploy": _apply_deploy,
-          "finalize": _apply_finalize, "repay": lambda *a: _apply_repay(*a),
+          "topup": _apply_topup, "spares": _apply_spares, "launch": _apply_launch, "probe": _apply_probe,
+          "deploy": _apply_deploy, "finalize": _apply_finalize, "repay": lambda *a: _apply_repay(*a),
           "repair": lambda *a: _apply_repair(*a)}
 
 
@@ -916,6 +1012,11 @@ def recover(state: dict, telemetry: dict, tick: int, cfg: Config) -> dict:
         m["warnings"].append(f"{step} outcome unknown; relying on launch shortfall messages")
         if m["phase"] == "BUILT":
             _phase(s, m, "FUELED", tick, recovered=True, unverified=True)
+    elif step == "spares":
+        # Unknown whether it bought: carry the planned amount. A launch refusal naming the cargo drops it.
+        m["spares_done"] = True
+        m["cargo_t"] = float(m.get("spares_planned_t") or cfg.cargo_avionics_t)
+        m["warnings"].append("spares outcome unknown; carrying, dropped if the launch is refused for it")
     elif step in ("bind", "finalize", "repay", "repair"):
         _bump(m, step)  # free (repay: the next one is sized from the live debt): retried under the next key
     elif step == "launch":
@@ -1130,7 +1231,7 @@ def status_summary(path: str | None = None) -> dict:
         return {**out, "state": None}
     out.update(halted=st.get("halted"), consecutive_failed=st.get("consecutive_failed"),
                pending=(st.get("pending") or {}).get("key"), stranded=st.get("stranded"),
-               missions=[{k: m.get(k) for k in ("no", "phase", "rocket_id", "kit_ids", "carry", "sats", "eta_tick",
+               missions=[{k: m.get(k) for k in ("no", "phase", "rocket_id", "kit_ids", "carry", "cargo_t", "sats", "eta_tick",
                                                 "fail_reason", "warnings")} for m in st.get("missions", [])])
     return out
 

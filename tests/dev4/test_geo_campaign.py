@@ -44,6 +44,7 @@ class FakeServer:
         self.deploy_refusals = 0
         self.crash_on_post: tuple[int, str] | None = None  # (n-th post, "before"|"after")
         self.posts = 0
+        self.refuse_commodities: set[str] = set()   # spot_trade buys of these are refused
 
     # ---- client API
     async def whoami(self):
@@ -118,6 +119,8 @@ class FakeServer:
                 self.cash -= 500_000
             return True, f"built {a['label']} ({i})", i
         if k == "spot_trade":
+            if a["commodity"] in self.refuse_commodities:
+                return False, f"spot_trade refused: no {a['commodity']} offered at {a['node_id']}", None
             node = self.inv.setdefault(a["node_id"], {})
             node[a["commodity"]] = node.get(a["commodity"], 0.0) + a["delta_tonnes"]
             self.cash -= 200 * a["delta_tonnes"]
@@ -152,6 +155,11 @@ class FakeServer:
                     return False, f"insufficient {c} at 'earth_alcantara': need {t}t", None
                 if step != "ok":
                     return False, step, None
+                for c, t in (a.get("cargo") or {}).items():  # the cargo leaves the pad with the rocket
+                    pad = self.inv.setdefault("earth_alcantara", {})
+                    if pad.get(c, 0.0) < t:
+                        return False, f"insufficient {c} at 'earth_alcantara': need {t}t", None
+                    pad[c] -= t
                 self._move(asm, a, 1)
                 return True, f"ORBIT ACHIEVED (flt-1) {asm['label']} -> leo_equatorial, fuel rem 81.2 t", None
             if departed or asm["in_transit"]:
@@ -233,14 +241,17 @@ def test_happy_path_two_kits_exact_actions(tmp_path):
         {"kind": "spot_trade", "node_id": "earth_alcantara", "commodity": "lh2", "delta_tonnes": 60.56}]
     assert ex[7] == {"kind": "refuel_assembly", "assembly_id": rocket, "lox_tonnes": 866.9, "lch4_tonnes": 143.0,
                      "lh2_tonnes": 60.06}
+    assert ex[8] == {"kind": "spot_trade", "node_id": "earth_alcantara", "commodity": "avionics", "delta_tonnes": 2.0}
+    ex = ex[:8] + ex[9:]  # the rest as before the spares, with the cargo on both transits
     assert ex[8:10] == [
         {"kind": "bind_flight_software", "assembly_id": rocket, "phase": "ascent", "program_id": "gnc-47501"},
         {"kind": "bind_site_autonomy", "assembly_id": rocket, "program_id": "edge-43311"}]
     assert ex[10] == {"kind": "launch_transit", "assembly_id": rocket, "destination_node": "leo_equatorial",
-                      "launch_azimuth_deg": 90.0, "kits": [k1, k2]}
+                      "launch_azimuth_deg": 90.0, "kits": [k1, k2], "cargo": {"avionics": 2.0}}
     assert "weather_override" not in ex[10]
     assert ex[11] == {"kind": "launch_transit", "assembly_id": rocket, "destination_node": "geo_ring",
-                      "tof_hours": 7.2, "transfer_mode": "lambert", "kits": [k1, k2]}
+                      "tof_hours": 7.2, "transfer_mode": "lambert", "kits": [k1, k2],
+                      "cargo": {"avionics": 2.0}}
     s1, s2 = m["sats"]["GC5-S1"], m["sats"]["GC5-S2"]
     assert ex[12:] == [
         {"kind": "deploy_kit", "kit_id": k1, "label": "GC5-S1"}, {"kind": "deploy_kit", "kit_id": k2, "label": "GC5-S2"},
@@ -248,12 +259,13 @@ def test_happy_path_two_kits_exact_actions(tmp_path):
         {"kind": "bind_site_autonomy", "assembly_id": s2, "program_id": "edge-45218"},
         {"kind": "scrap_assembly", "assembly_id": rocket}]
     keys = list(dict.fromkeys(fake.posted_keys))
-    assert keys == ["geoc5:build:0", "geoc5:fuel:0", "geoc5:bind:0", "geoc5:launch:0", "geoc5:probe:0",
+    assert keys == ["geoc5:build:0", "geoc5:fuel:0", "geoc5:spares:0", "geoc5:bind:0", "geoc5:launch:0", "geoc5:probe:0",
                     "geoc5:deploy:0", "geoc5:finalize:0"]
     assert len(fake.posted_keys) == len(keys)  # nothing re-posted
     assert len(fake.telemetry_ticks) == 1      # one look for labels/inventory before building
     on_disk = json.loads((tmp_path / "state.json").read_text())
     assert on_disk["missions"][0]["phase"] == "DONE" and on_disk["pending"] is None
+    assert on_disk["missions"][0]["cargo_t"] == 2.0
 
 
 def test_every_emitted_action_validates_against_the_bundled_schema(tmp_path):
@@ -279,7 +291,7 @@ def _happy_reference(tmp_path):
 
 
 @pytest.mark.parametrize("when", ["before", "after"])
-@pytest.mark.parametrize("nth", range(1, 8))
+@pytest.mark.parametrize("nth", range(1, 9))
 def test_crash_around_every_post_resumes_without_duplicates(tmp_path, nth, when):
     ref = _happy_reference(tmp_path)
     fake = FakeServer()
@@ -291,7 +303,7 @@ def test_crash_around_every_post_resumes_without_duplicates(tmp_path, nth, when)
     assert kinds(fake) == kinds(ref)
 
 
-@pytest.mark.parametrize("nth", range(1, 8))
+@pytest.mark.parametrize("nth", range(1, 9))
 def test_long_outage_after_post_recovers_from_telemetry(tmp_path, nth):
     """The process dies right after a POST and stays down 30 ticks: the results have left the 16-tick feed.
     The outcome is recovered from telemetry (labels, position); no paid action runs twice."""
@@ -361,7 +373,7 @@ def test_probe_rounds_then_one_kit_left_at_the_stopover(tmp_path):
     fake = FakeServer()
     fake.probe_ok = lambda rnd, kits, mode, tof: len(kits) == 1 and mode == "lambert" and tof == 7.2
     logs = []
-    r = drive(fake, cfg_for(tmp_path), logs=logs)
+    r = drive(fake, cfg_for(tmp_path, cargo_avionics_t=0.0), logs=logs)  # no cargo to drop first
     m = r.state["missions"][0]
     assert m["phase"] == "DONE"
     k1, k2 = m["kit_ids"]["GC5-K1"], m["kit_ids"]["GC5-K2"]
@@ -376,7 +388,7 @@ def test_probe_rounds_then_one_kit_left_at_the_stopover(tmp_path):
 def test_a_later_mission_picks_up_the_stranded_kit(tmp_path):
     fake = FakeServer()
     fake.probe_ok = lambda rnd, kits, mode, tof: rnd > 7 and mode == "lambert" and tof == 7.2
-    cfg = cfg_for(tmp_path, max_missions=2)
+    cfg = cfg_for(tmp_path, max_missions=2, cargo_avionics_t=0.0)
     r = drive(fake, cfg, steps=400)
     m5, m6 = r.state["missions"]
     assert [m5["phase"], m6["phase"]] == ["DONE", "DONE"]
@@ -415,6 +427,76 @@ def test_deploy_refusal_is_retried(tmp_path):
     r = drive(fake, cfg_for(tmp_path, kits_per_mission=1))
     assert phases(r.state) == ["DONE"]
     assert [k for k in fake.posted_keys if ":deploy:" in k] == ["geoc5:deploy:0", "geoc5:deploy:1", "geoc5:deploy:2"]
+
+
+# ------------------------------------------------------------------ repair spares (avionics cargo)
+
+def _transits(fake):
+    return [a for a in fake.posted_actions if a["kind"] == "launch_transit"]
+
+
+def test_spares_buy_refused_still_launches_without_cargo(tmp_path):
+    fake = FakeServer()
+    fake.refuse_commodities = {"avionics"}
+    logs = []
+    r = drive(fake, cfg_for(tmp_path), logs=logs)
+    m = r.state["missions"][0]
+    assert phases(r.state) == ["DONE"] and m["cargo_t"] == 0.0
+    assert "geoc5:spares:0" in fake.posted_keys and "geoc5:launch:0" in fake.posted_keys
+    assert all("cargo" not in a for a in _transits(fake))
+    assert any(e["event"] == "spares_refused" for e in logs)
+
+
+def test_spares_off_posts_no_buy(tmp_path):
+    fake = FakeServer()
+    r = drive(fake, cfg_for(tmp_path, cargo_avionics_t=0.0))
+    assert phases(r.state) == ["DONE"]
+    assert not any(":spares:" in k for k in fake.posted_keys)
+    assert all("cargo" not in a for a in _transits(fake))
+
+
+def test_spares_only_on_the_first_cargo_missions(tmp_path):
+    fake = FakeServer(cash=50_000_000.0)
+    r = drive(fake, cfg_for(tmp_path, max_missions=3, kits_per_mission=1, cargo_missions=2), steps=600)
+    assert phases(r.state) == ["DONE"] * 3
+    assert [m["cargo_t"] for m in r.state["missions"]] == [2.0, 2.0, 0.0]
+    buys = [a for a in fake.executed if a["kind"] == "spot_trade" and a["commodity"] == "avionics"]
+    assert len(buys) == 2
+
+
+def test_spares_skipped_when_destination_already_stocked(tmp_path):
+    fake = FakeServer()
+    fake.inv["geo_ring"] = {"avionics": 5.0}
+    r = drive(fake, cfg_for(tmp_path))
+    assert phases(r.state) == ["DONE"] and r.state["missions"][0]["cargo_t"] == 0.0
+    assert not any(":spares:" in k for k in fake.posted_keys)
+
+
+def test_spares_skipped_when_cash_is_short(tmp_path):
+    fake = FakeServer(cash=1_080_000.0)  # ~74k left after build + fuel: under reserve + 2 t x 36k
+    r = drive(fake, cfg_for(tmp_path, mission_budget_usd=1_000_000.0))
+    assert phases(r.state) == ["DONE"] and r.state["missions"][0]["cargo_t"] == 0.0
+    assert not any(":spares:" in k for k in fake.posted_keys)
+
+
+def test_launch_refused_for_cargo_drops_it_and_launches(tmp_path):
+    fake = FakeServer()
+    fake.launch_script = ["need:avionics:2.0", "ok"]
+    r = drive(fake, cfg_for(tmp_path))
+    m = r.state["missions"][0]
+    assert phases(r.state) == ["DONE"] and m["cargo_t"] == 0.0
+    t = _transits(fake)
+    assert t[0]["cargo"] == {"avionics": 2.0} and "cargo" not in t[1]
+    assert not any(":topup:" in k for k in fake.posted_keys)
+
+
+def test_probe_drops_cargo_before_a_kit(tmp_path):
+    fake = FakeServer()
+    fake.probe_ok = lambda rnd, kits, mode, tof: rnd > 6 and mode == "lambert" and tof == 7.2
+    r = drive(fake, cfg_for(tmp_path))
+    m = r.state["missions"][0]
+    assert phases(r.state) == ["DONE"] and m["cargo_t"] == 0.0
+    assert r.state["stranded"] == [] and len(m["carry"]) == 2
 
 
 # ------------------------------------------------------------------ gates, budget, credit
@@ -489,6 +571,11 @@ def test_config_from_env():
                               "GEO_CAMPAIGN_ROCKET_BP": "bp-1", "GEO_CAMPAIGN_MAX_CREDIT_USD": "250000"})
     assert cfg.armed and cfg.kits_per_mission == 3 and cfg.fuel == {"lox": 500.0, "lch4": 100.0}
     assert cfg.rocket_bp == "bp-1" and cfg.max_credit_usd == 250_000.0
+    assert cfg.cargo_avionics_t == 2.0 and cfg.cargo_missions == 2 and cfg.cargo_avionics_min_geo_t == 4.0
+    c2 = gc.Config.from_env({"GEO_CAMPAIGN_CARGO_AVIONICS_T": "3.5", "GEO_CAMPAIGN_CARGO_MISSIONS": "4"})
+    assert c2.cargo_avionics_t == 3.5 and c2.cargo_missions == 4
+    with pytest.raises(ValueError):
+        gc.Config.from_env({"GEO_CAMPAIGN_CARGO_AVIONICS_T": "-1"})
     assert not gc.Config.from_env({"GEO_CAMPAIGN_ARMED": "yes"}).armed
     with pytest.raises(ValueError):
         gc.Config.from_env({"GEO_CAMPAIGN_FUEL_JSON": '{"kerosene": 5}'})
