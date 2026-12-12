@@ -106,8 +106,8 @@ def test_new_assembly_waits_min_age():
     sat = asm("asm-50010", "GeoSat-20")
     assert g.decide([pulse(100, sat)], state) == []          # first seen at 100
     assert state["first_seen"]["asm-50010"] == 100
-    assert g.decide([pulse(139, sat)], state) == []          # 39 ticks: still too young
-    acts = g.decide([pulse(140, sat)], state)                # 40 ticks: act
+    assert g.decide([pulse(107, sat)], state) == []          # 7 ticks: still too young
+    acts = g.decide([pulse(108, sat)], state)                # 8 ticks: act
     assert [a["assembly_id"] for a in acts] == ["asm-50010"]
 
 

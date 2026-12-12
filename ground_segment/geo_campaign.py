@@ -20,8 +20,8 @@ Environment (all optional):
   GEO_CAMPAIGN_MISSION_BUDGET_USD  950000     cash (above the reserve) needed before a mission is started
   GEO_CAMPAIGN_CASH_RESERVE_USD    20000
   GEO_CAMPAIGN_MAX_CREDIT_USD      0          > 0: may draw credit up to this total debt to reach the budget
-  GEO_CAMPAIGN_LAST_START_TICK     6400       never START a mission (build) after this tick
-  GEO_CAMPAIGN_MAX_MISSIONS        3          missions started by this campaign, in total
+  GEO_CAMPAIGN_LAST_START_TICK     9000       never START a mission (build) after this tick (the payback gate decides earlier)
+  GEO_CAMPAIGN_MAX_MISSIONS        12         missions started by this campaign, in total (payback, risk and price gates still apply)
   GEO_CAMPAIGN_FIRST_MISSION_NO    5          used in labels (GC5-R, GC5-K1, GC5-S1) and keys (geoc5:build:0)
   GEO_CAMPAIGN_ASCENT_PROGRAM      gnc-47501  bound to the rocket, phase ascent (ascent_h3h_v2, 182 km perigee target)
   GEO_CAMPAIGN_KEEPALIVE_PROGRAM   edge-43311 step_site bound to the rocket before launch (debris at LEO)
@@ -115,8 +115,8 @@ class Config:
     mission_budget_usd: float = 950_000.0
     cash_reserve_usd: float = 20_000.0
     max_credit_usd: float = 0.0
-    last_start_tick: int = 6400
-    max_missions: int = 3
+    last_start_tick: int = 9000  # aggressive: the MIN_PAYBACK_RATIO gate stops late missions
+    max_missions: int = 12  # aggressive: each GEO pair clears 1.5x its budget or is not started
     first_mission_no: int = 5
     ascent_program: str = "gnc-47501"  # ascent_h3h_v2 (3325baa): live perigees were 145-157 km on gnc-39926
     keepalive_program: str = "edge-43311"

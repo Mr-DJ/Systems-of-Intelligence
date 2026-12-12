@@ -421,7 +421,7 @@ def test_deploy_refusal_is_retried(tmp_path):
 
 def test_last_start_tick_respected(tmp_path):
     fake = FakeServer(tick=6401)
-    r = drive(fake, cfg_for(tmp_path), steps=20)
+    r = drive(fake, cfg_for(tmp_path, last_start_tick=6400), steps=20)
     assert fake.posted_keys == [] and fake.telemetry_ticks == []
     assert all(not m["started"] for m in r.state["missions"])
 
