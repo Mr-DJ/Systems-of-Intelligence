@@ -78,9 +78,10 @@ def make_vehicle(name, stages, fairing_d, fairing_l, fairing_t=FAIRING_T, bus_t=
 
 
 # Heavy-3S (bp-38505, designed at tick 2339, issue #54). The receipt gives 93.7 t total dry; the dry-mass floor
-# gives 88.0 t for the three stages, so 5.7 t is fairing + frame/bus. How it splits is not known: the default here
-# puts 4.2 t in the fairing and 1.5 t on the bus; pass bus_t=5.7, fairing_t=0.0 for the worst case.
-def heavy_3s(fairing_t=4.2, bus_t=1.5):
+# gives 88.0 t for the three stages, so 5.7 t is launcher frame + fairing. The default follows the Mk-I
+# calibration above: the 4.21 t frame rides to orbit on the last stage and the rest (1.49 t) is fairing.
+# Worst case: bus_t=5.7, fairing_t=0.0.
+def heavy_3s(fairing_t=1.49, bus_t=BUS_T):
     return make_vehicle("Heavy-3S", [
         dict(name="S1", propellant="methalox", prop=650.0, n=20, f_eng=1100.0, eps=16.0, reusable=False),
         dict(name="S2", propellant="hydrolox", prop=320.0, n=4, f_eng=1000.0, eps=120.0, reusable=False),
