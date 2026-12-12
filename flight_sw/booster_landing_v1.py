@@ -5,8 +5,9 @@ import math
 # Phases (mem["ph"]):
 #   0 trim   - right after stage_sep: burn retrograde until the ballistic impact point is inside the ASDS band
 #   1 coast  - engines off, wait for the entry burn point
-#   2 entry  - burn retrograde down to V_ENTRY before the dense air, so drag alone keeps Q under the 72 kPa limit
-#   3 aero   - engines off; a backup burn holds Q if it is still heading for the limit
+#   2 entry  - burn retrograde down to V_ENTRY before the dense air
+#   3 aero   - engines off while drag does the work; a burn holds Q whenever it is heading for the 72 kPa limit.
+#              With a small drag area this burn does most of the braking, so it needs fuel: see ascent_v3.
 #   4 land   - track a descent-speed profile v_ref(h): hard braking (A_HI) down to H_SW, gentle (A_LOW) to V_TD at
 #              H_TD, then V_TD to the ground. Slower than the profile = engines off, so no fuel is spent hovering.
 # Live-VM rules (tools/lint_vm.py): no tuples, bare builtins (sqrt, atan2, hypot), no module-level state.
@@ -15,7 +16,7 @@ import math
 def step(telem, mem):
     DR_MAX = 640000.0      # m, ballistic impact point to aim under (ASDS accepts 20..680 km)
     H_ENTRY = 40000.0      # m, the entry burn is finished by this altitude
-    V_ENTRY = 1750.0       # m/s, surface-relative speed allowed at H_ENTRY
+    V_ENTRY = 1200.0       # m/s, surface-relative speed allowed at H_ENTRY
     Q_SOFT = 60000.0       # Pa, backup burn if Q is predicted above this (hard limit 72,000)
     Q_LOOK = 4.0           # s, look-ahead for the Q prediction
     A_BURN = 45.0          # m/s^2, thrust acceleration wanted for the trim and entry burns (3 engines at 59 t)
@@ -39,7 +40,8 @@ def step(telem, mem):
     m = telem["mass_t"] * 1000.0
     fuel = telem["stage_fuel_t"]
     q = telem["dyn_pressure_pa"]
-    f1 = telem["max_thrust_kn"] * 1000.0 / telem["engine_count"]   # one engine at this back-pressure, N
+    # one engine at this back-pressure, N; floored so a zero reading (fuel out) cannot divide by zero
+    f1 = max(1.0, telem["max_thrust_kn"] * 1000.0 / max(1, telem["engine_count"]))
     retro = degrees(atan2(-vr, -vh)) if v > 1.0 else 90.0
     n_burn = int(clamp(ceil(A_BURN * m / f1), 3, 5))   # engine count grows with mass; 9 would exceed 14.5 g
     n_lim = int(clamp(ceil(A_LIM * m / f1), 2, 5))

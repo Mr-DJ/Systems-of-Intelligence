@@ -12,6 +12,7 @@ from tools import lint_vm, sim_ascent, sim_landing
 
 ROOT = Path(__file__).resolve().parents[2]
 LANDER = ROOT / "flight_sw" / "booster_landing_v1.py"
+ASCENT_RECOVERY = ROOT / "flight_sw" / "ascent_v3.py"   # ascent_v2 with a bigger Stage 1 reserve
 
 
 def coast(telem, mem):
@@ -166,10 +167,46 @@ def test_lander_lands_from_the_real_ascent_separation_state():
     assert res["outcome"] == "landed", res
 
 
+def test_lander_survives_zero_thrust_telemetry():
+    """The spec does not say what max_thrust_kn reads at fuel-out; a division by zero would be a charged vm_error."""
+    step = sim_landing.load_step(LANDER)
+    seen = {}
+
+    def spy(telem, mem):
+        if not seen:
+            seen.update(telem)
+        return {"throttle": 0.0, "pitch_deg": 90.0}
+
+    sim_landing.fly(spy, t_max=1.0)
+    for ph in range(5):
+        for alt in (60_000.0, 20_000.0, 2_000.0, 20.0, 1.0):
+            telem = dict(seen, max_thrust_kn=0.0, stage_fuel_t=0.0, alt_m=alt, v_radial_ms=-200.0)
+            cmd = step(telem, {"ph": ph})
+            assert set(cmd) <= sim_landing.LANDING_KEYS and -180.0 <= cmd["pitch_deg"] <= 180.0
+
+
+def test_recovery_ascent_keeps_a_bigger_stage_1_reserve_and_still_reaches_orbit():
+    assert lint_vm.lint_vm_source(ASCENT_RECOVERY, "step") == []
+    res = sim_ascent.fly(sim_ascent.load_step(ASCENT_RECOVERY), az=-20.0, payload=12.5)
+    assert res["outcome"] == "orbit_achieved", res
+    assert res["sep_state"]["fuel_t"] == pytest.approx(48.0, abs=3.0)
+    assert res["s2_fuel_left"] > 2.0
+
+
+@pytest.mark.parametrize("area_mode", ["design", "fuel"])
+def test_lander_lands_from_the_recovery_ascent_under_both_area_readings(area_mode):
+    asc = sim_ascent.fly(sim_ascent.load_step(ASCENT_RECOVERY), az=-20.0, payload=12.5)
+    res = sim_landing.fly(sim_landing.load_step(LANDER), init=asc["sep_state"], az=-20.0, area_mode=area_mode)
+    assert res["outcome"] == "landed", res
+    assert res["peak_q"] <= 66_000.0 and res["fuel_left_t"] >= 2.0
+
+
 def test_lander_sweep_meets_the_98_percent_gate():
     cells = sim_landing.sweep(LANDER, seeds=20)
     gated = [cell for cell in cells if cell["gate"]]
     assert len(gated) >= 21, "the gate matrix lost cells (an ascent case never reached stage_sep?)"
+    both = [cell for cell in gated if "ascent_v3" in cell["name"]]
+    assert {"area=fuel" in cell["name"] for cell in both} == {True, False}, "ascent_v3 must be gated under both readings"
     for cell in gated:
         assert cell["success"] >= 0.98, cell
         assert cell["max_v_touchdown"] <= 3.0 and cell["max_q"] <= 66_000.0 and cell["max_g"] <= 13.0, cell
