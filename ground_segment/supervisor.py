@@ -9,6 +9,7 @@ Services are started if their module exists and has an async `run()` / `run_inge
   ingestor   (ground_segment/ingestor.py)    -- always
   daemon     (ground_segment/daemon.py)      -- 1 s control loop, when written
   strategist (ground_segment/strategist.py)  -- Claude strategy loop, when written
+  geo_campaign (ground_segment/geo_campaign.py) -- GEO missions; does nothing unless GEO_CAMPAIGN_ARMED=1
 A crashed service is restarted after a short backoff; the others keep running.
 """
 import asyncio
@@ -28,7 +29,8 @@ from ground_segment.ingestor import load_env
 ROOT = Path(__file__).resolve().parent.parent
 STARTED = time.time()
 SERVICES: dict[str, dict] = {}
-SERVICE_ENTRYPOINTS = [("ingestor", "run_ingestor"), ("daemon", "run"), ("strategist", "run")]
+SERVICE_ENTRYPOINTS = [("ingestor", "run_ingestor"), ("daemon", "run"), ("strategist", "run"),
+                       ("geo_campaign", "run")]  # idles unless GEO_CAMPAIGN_ARMED=1
 TREND_PULSES = 200  # cash trend window, in telemetry pulses (one per tick)
 STOP_GRACE_S = 8.0  # wait this long for services to finish after SIGTERM; Docker kills at 10 s
 # Latest GET /v1/company/whoami ($0, checked live: cash did not move). The only place NEV is published;
@@ -103,6 +105,11 @@ def status() -> dict:
                        assemblies=len(p.get("assemblies", [])))
     except Exception as exc:  # DB not created yet, or locked briefly
         out["db_error"] = repr(exc)
+    try:
+        from ground_segment import geo_campaign
+        out["geo_campaign"] = geo_campaign.status_summary()
+    except Exception as exc:  # the campaign view must never break /status
+        out["geo_campaign"] = {"error": repr(exc)[:200]}
     who_age = round(time.time() - WHOAMI["fetched_at"], 1) if WHOAMI["fetched_at"] else None
     out["nev"] = WHOAMI["data"].get("net_economic_value")
     out["whoami"] = {**WHOAMI["data"], "age_s": who_age, "error": WHOAMI["error"]}
