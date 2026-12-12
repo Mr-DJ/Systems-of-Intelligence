@@ -2,3 +2,11 @@ anthropic==2.20.0
 httpx==0.29.0
 httpx2==2.18.1
 websockets==17.4
+
+# Offline mock server + Evaluator suite
+aiohttp>=3.9,<4
+pytest>=8,<9
+
+# tools/fetch_docs.py (pre-event docs mirror)
+beautifulsoup4>=4.12
+markdownify>=0.13
