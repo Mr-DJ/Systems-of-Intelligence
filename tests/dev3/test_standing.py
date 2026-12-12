@@ -151,7 +151,9 @@ def test_a_campaign_that_is_not_armed_never_holds_the_daemon(tmp_path, monkeypat
 
 @pytest.mark.parametrize("state, why", [
     (None, "can still start"), ({"missions": []}, "can still start"), (FLYING, "in progress"),
-    ({"missions": [{"no": 5, "phase": "PLANNED", "started": False}]}, "in progress"),
+    ({"missions": [{"no": 5, "phase": "PLANNED", "started": False}]}, "can still start"),
+    ({"missions": [{"no": 5, "phase": "PLANNED", "started": True}]}, "in progress"),
+    ({"missions": [{"no": 5, "phase": "DONE", "started": True}, {"no": 6, "phase": "BUILT", "started": True}]}, "in progress"),
     ({**FINISHED, "pending": {"key": "geoc5:finalize:0"}}, "waiting for the results"),
     (FINISHED, "can still start"), ("{not json", "cannot be read"), ("[1, 2]", "cannot be read")])
 def test_an_armed_campaign_that_may_still_post_holds_the_daemon(tmp_path, monkeypatch, state, why):
@@ -168,7 +170,13 @@ def test_settings_that_cannot_be_read_hold_the_daemon(tmp_path, monkeypatch):
     ({**FINISHED, "halted": "two consecutive failed missions"}, {}),
     (FINISHED, {"MAX_MISSIONS": 1}),
     (FINISHED, {"LAST_START_TICK": 99}),
-    ({"missions": []}, {"LAST_START_TICK": 99})])
+    ({"missions": []}, {"LAST_START_TICK": 99}),
+    # the campaign leaves an unpaid mission PLANNED for ever once it can no longer start it
+    ({"missions": [{"no": 5, "phase": "DONE", "started": True}, {"no": 6, "phase": "PLANNED", "started": False}]},
+     {"LAST_START_TICK": 99}),
+    ({"missions": [{"no": 5, "phase": "DONE", "started": True}, {"no": 6, "phase": "PLANNED", "started": False}]},
+     {"MAX_MISSIONS": 1}),
+    ({"missions": [{"no": 6, "phase": "PLANNED", "started": False}], "halted": "two consecutive failed missions"}, {})])
 def test_a_campaign_that_is_finished_for_good_lets_the_daemon_send(tmp_path, monkeypatch, state, settings):
     campaign(monkeypatch, tmp_path, state, **settings)
     assert daemon.campaign_may_post(100) is None
@@ -191,3 +199,18 @@ def test_a_free_directive_also_waits_for_the_campaign(db, tmp_path, monkeypatch)
                    "VALUES ('strategist', 't', 'r', ?, 5)", (json.dumps([{"kind": "cancel_market_order", "order_id": "ord-1"}]),))
     assert daemon.tick_once(db, SPEC, daemon.DirectivePolicy(SPEC), SNAP, armed=True) == []
     assert sent(db) == 0
+
+
+@pytest.mark.parametrize("settings, halted", [({"LAST_START_TICK": 99}, None), ({"MAX_MISSIONS": 1}, None),
+                                              ({}, "stopped by a person")])
+def test_when_the_guard_lets_the_daemon_send_the_campaign_itself_posts_nothing(tmp_path, monkeypatch, settings, halted):
+    from ground_segment import geo_campaign
+    campaign(monkeypatch, tmp_path, None, **settings)
+    cfg = geo_campaign.Config.from_env()
+    done = geo_campaign._new_mission(5, cfg)
+    done.update(phase="DONE", started=True)
+    state = {**geo_campaign.new_state(), "missions": [done, geo_campaign._new_mission(6, cfg)], "halted": halted}
+    (tmp_path / "campaign.json").write_text(json.dumps(state))
+    assert daemon.campaign_may_post(100) is None
+    _, decision = geo_campaign.next_actions(state, {"tick": 100, "cash_usd": 9e6, "credit_debt": 0.0}, cfg)
+    assert decision.kind == "idle", decision  # the campaign's own rules agree: it has nothing left to post

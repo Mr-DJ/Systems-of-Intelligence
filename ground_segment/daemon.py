@@ -221,7 +221,11 @@ def campaign_may_post(tick: int) -> str | None:
         state = geo_campaign.load_state(cfg.state_path)
         if state.get("pending"):
             return "the GEO campaign is waiting for the results of a batch"
-        if geo_campaign.active_mission(state) is not None:
+        # A mission that is planned but not yet paid for posts nothing by itself: whether it may start is the
+        # same test as for a new one (below). The campaign leaves such a mission PLANNED for ever once it is
+        # past its last start tick, so counting it as "in progress" would hold the daemon for ever too.
+        if any(m.get("phase") not in geo_campaign.TERMINAL and (m.get("started") or m.get("phase") != "PLANNED")
+               for m in state["missions"]):
             return "a GEO campaign mission is in progress"
         started = sum(1 for m in state["missions"] if m.get("started"))
         if state.get("halted") or started >= cfg.max_missions or tick > cfg.last_start_tick:
