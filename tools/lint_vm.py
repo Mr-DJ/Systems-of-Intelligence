@@ -6,7 +6,11 @@ Based on the event cookbook (cookbooks/local-rk4-hitl-pipeline) and FLIGHT_VM_SP
 
 Errors fail the lint (exit 1). Warnings are printed but do not fail: they flag things the spec
 does not settle (method calls other than dict.get, while loops vs the ops budget, recursion).
-Tuples and `math.sqrt(...)`-style calls are allowed: the official cookbook skeleton uses both.
+
+Live-server evidence beats the cookbook: at tick 1051 ascent_v2 failed to compile on the server with
+"unexpected token Comma", so the VM has no tuples (no `return a, b`, no `a, b = ...`, no `(a, b)`),
+even though the cookbook skeleton uses them. For the same reason only the spec's bare builtins are
+accepted for maths (`sqrt(x)`, not `math.sqrt(x)`); `math.pi`, `math.e`, `math.tau` stay allowed.
 """
 import ast
 import sys
@@ -15,7 +19,7 @@ from pathlib import Path
 FORBIDDEN_NODES = (ast.Lambda, ast.ClassDef, ast.Try, ast.With, ast.Global, ast.Nonlocal,
                    ast.Delete, ast.Assert, ast.Yield, ast.YieldFrom, ast.AsyncFunctionDef,
                    ast.Await, ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp, ast.Raise,
-                   ast.JoinedStr, ast.Set, ast.Starred, ast.NamedExpr, ast.Match)
+                   ast.JoinedStr, ast.Set, ast.Starred, ast.NamedExpr, ast.Match, ast.Tuple)
 FORBIDDEN_OPS = (ast.Is, ast.IsNot)
 FORBIDDEN_AUG = (ast.FloorDiv, ast.Mod, ast.Pow)
 MAX_BYTES = 24_576
@@ -24,9 +28,8 @@ MAX_BYTES = 24_576
 VM_BUILTINS = {"abs", "fabs", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot",
                "exp", "log", "log10", "pow", "floor", "ceil", "round", "radians", "degrees", "clamp",
                "min", "max", "sum", "len", "int", "float", "bool", "isnan", "isinf", "range"}
-# `math.<name>`: the spec's math functions plus its three constants (no math.clamp: clamp is a bare builtin)
-MATH_ATTRS = (VM_BUILTINS - {"clamp", "min", "max", "sum", "len", "int", "float", "bool", "range", "abs",
-                             "round"}) | {"pi", "e", "tau"}
+# `math.<name>`: only the spec's three constants. Functions must be called by their bare builtin name.
+MATH_ATTRS = {"pi", "e", "tau"}
 KNOWN_METHODS = {"get"}  # d.get(k, default) is the only method the spec names
 
 
@@ -54,7 +57,10 @@ def lint_vm_report(path: Path, entry: str) -> tuple[list[str], list[str]]:
 
     for node in ast.walk(tree):
         line = getattr(node, "lineno", "?")
-        if isinstance(node, FORBIDDEN_NODES):
+        if isinstance(node, ast.Tuple):
+            errs.append(f"Line {line}: tuple (comma expression) - the live VM rejects it with "
+                        "'unexpected token Comma'; return a list and index it instead")
+        elif isinstance(node, FORBIDDEN_NODES):
             errs.append(f"Line {line}: {type(node).__name__} is not supported by the VM")
         elif isinstance(node, ast.Compare) and any(isinstance(op, FORBIDDEN_OPS) for op in node.ops):
             errs.append(f"Line {line}: use == None / != None instead of is / is not")
@@ -66,7 +72,8 @@ def lint_vm_report(path: Path, entry: str) -> tuple[list[str], list[str]]:
             errs.append(f"Line {line}: 'from ... import' not allowed; use 'import math'")
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "math":
             if node.attr not in MATH_ATTRS:
-                errs.append(f"Line {line}: math.{node.attr} is not in the VM's math set")
+                hint = f"; call the bare builtin {node.attr}()" if node.attr in VM_BUILTINS else ""
+                errs.append(f"Line {line}: math.{node.attr} is not allowed (only math.pi/e/tau){hint}")
         elif isinstance(node, ast.While):
             warns.append(f"Line {line}: while loop; make sure it is bounded (4,000 ops/step flight, 2,400 ops/tick site)")
 
