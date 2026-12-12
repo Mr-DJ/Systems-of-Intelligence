@@ -666,25 +666,79 @@ def have_credentials() -> bool:
     return cfg.is_dir() and any(cfg.iterdir())
 
 
-def make_client():
-    """AsyncAnthropic client, or None when no credentials are configured (deterministic-only mode)."""
-    if not have_credentials():
-        return None
+def di_configured() -> bool:
+    """The organisers' Durable Intelligence proxy (free credits): all three vars come from `whoami`
+    (`scripts/di_env.py` writes them)."""
+    env = os.environ
+    return bool(env.get("DI_ANTHROPIC_PROXY_URL") and env.get("DI_API_KEY") and env.get("DI_PROJECT"))
+
+
+class _DIPathRewrite:
+    """httpx transport wrapper: the SDK posts to `{base}/v1/messages`, the DI proxy serves `{base}/messages`
+    (`{base}/v1/messages` 404s "Unknown proxy endpoint"). Strips the SDK's `/v1` after the proxy prefix."""
+
+    def __init__(self, prefix: str, inner=None):
+        import httpx2  # the anthropic SDK's HTTP stack (it rejects plain httpx objects)
+        self.prefix = prefix.rstrip("/")
+        self.inner = inner if inner is not None else httpx2.AsyncHTTPTransport()
+
+    async def handle_async_request(self, request):
+        path = request.url.path
+        if path.startswith(self.prefix + "/v1/"):
+            request.url = request.url.copy_with(path=self.prefix + path[len(self.prefix) + 3:])
+        return await self.inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
+
+def make_di_client(transport=None):
+    """AsyncAnthropic pointed at the DI proxy (key in x-api-key and Bearer, project in DI-Project).
+    `transport` is the inner httpx2 transport (tests pass an httpx2.MockTransport)."""
     import anthropic
-    return anthropic.AsyncAnthropic(timeout=300.0, max_retries=2)
+    import httpx2
+    from urllib.parse import urlsplit
+    env = os.environ
+    url = env["DI_ANTHROPIC_PROXY_URL"].rstrip("/")
+    http = anthropic.DefaultAsyncHttpxClient(transport=_DIPathRewrite(urlsplit(url).path, transport),
+                                             timeout=httpx2.Timeout(300.0, connect=10.0))
+    key = env["DI_API_KEY"]
+    return anthropic.AsyncAnthropic(api_key=key, base_url=url,
+                                    default_headers={"DI-Project": env["DI_PROJECT"], "x-api-key": key,
+                                                     "Authorization": f"Bearer {key}"},
+                                    http_client=http, timeout=300.0, max_retries=1)
+
+
+def make_client():
+    """AsyncAnthropic client, or None when no credentials are configured (deterministic-only mode).
+    With the DI proxy configured it goes through the proxy, and `ask_claude` falls back once to the direct
+    client (when we also have our own credentials) on a proxy 5xx or connection error."""
+    import anthropic
+    direct = anthropic.AsyncAnthropic(timeout=300.0, max_retries=2) if have_credentials() else None
+    if not di_configured():
+        return direct
+    client = make_di_client()
+    client._direct_fallback = direct
+    return client
+
+
+def _proxy_failed(e: Exception) -> bool:
+    import anthropic
+    if isinstance(e, anthropic.APIConnectionError):  # includes APITimeoutError
+        return True
+    return isinstance(e, anthropic.APIStatusError) and e.status_code >= 500
 
 
 async def ask_claude(client, s: dict, model: str) -> dict:
-    """One structured strategy read. Raises on API errors; returns {"refused": ...} on a full-chain refusal."""
-    resp = await client.beta.messages.create(
-        model=model,
-        max_tokens=16000,
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",
-        output_config={"effort": "high", "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
-        system=SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": "Snapshot (JSON):\n" + json.dumps(s, default=str)}],
-    )
+    """One structured strategy read. Raises on API errors; returns {"refused": ...} on a full-chain refusal.
+    A DI-proxy client that fails with a 5xx/connection error is retried once on its direct fallback client."""
+    try:
+        resp = await _create(client, s, model)
+    except Exception as e:  # noqa: BLE001 - re-raised unless it is a proxy failure with a fallback
+        direct = getattr(client, "_direct_fallback", None)
+        if direct is None or not _proxy_failed(e):
+            raise
+        resp = await _create(direct, s, model)
     if resp.stop_reason == "refusal":
         cat = getattr(resp.stop_details, "category", None) if resp.stop_details else None
         return {"refused": cat or "unknown"}
@@ -696,6 +750,18 @@ async def ask_claude(client, s: dict, model: str) -> dict:
     out = json.loads(text)
     out["_model"] = resp.model
     return out
+
+
+async def _create(client, s: dict, model: str):
+    return await client.beta.messages.create(
+        model=model,
+        max_tokens=16000,
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        output_config={"effort": "high", "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
+        system=SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": "Snapshot (JSON):\n" + json.dumps(s, default=str)}],
+    )
 
 
 # --------------------------------------------------------------------------- writes
