@@ -42,12 +42,15 @@ def step(telem, mem):
     q = telem["dyn_pressure_pa"]
     # One engine's thrust, N. max_thrust_kn / engine_count is exact if the server reports every engine at the
     # current back-pressure. The spec does not say it does: if it reports 0 while coasting, or only the engines
-    # that are burning, fall back to 80% of the rated single-engine thrust (sea-level back-pressure costs 16%).
-    f1 = max(1.0, telem["max_thrust_kn"] * 1000.0 / max(1, telem["engine_count"]),
-             800.0 * telem.get("single_engine_thrust_kn", 0.0))
+    # that are burning, fall back to 80% of the rated single-engine thrust (sea-level back-pressure costs 16%),
+    # and never go below 600 kN, the least a Mk-I engine gives. Too low a figure only makes the script brake harder.
+    n_eng = max(1, int(telem["engine_count"]))
+    f1 = max(telem["max_thrust_kn"] * 1000.0 / n_eng, 800.0 * telem.get("single_engine_thrust_kn", 0.0))
+    f1 = max(f1, 600000.0)
     retro = degrees(atan2(-vr, -vh)) if v > 1.0 else 90.0
-    n_burn = int(clamp(ceil(A_BURN * m / f1), 3, 5))   # engine count grows with mass; 9 would exceed 14.5 g
-    n_lim = int(clamp(ceil(A_LIM * m / f1), 2, 5))
+    # engine count grows with mass (9 would exceed 14.5 g) and never exceeds what the stage has
+    n_burn = int(clamp(ceil(A_BURN * m / f1), min(3, n_eng), min(5, n_eng)))
+    n_lim = int(clamp(ceil(A_LIM * m / f1), min(2, n_eng), min(5, n_eng)))
     a_burn = n_burn * f1 / m
 
     if ph == 0:
@@ -103,13 +106,24 @@ def step(telem, mem):
             a_ff = a_hi
         # feed-forward = the deceleration the profile needs at the current speed (zero when not descending)
         a_r = g + a_ff * clamp(-vr / v_ref, 0.0, 1.5) + KP * (-v_ref - vr)
+        # Hover guard. If the thrust the script assumes is off (say the telemetry gave a per-engine figure 20% low),
+        # this law can settle into a hover above the pad and burn the tank dry. A healthy descent is never slower
+        # than 0.5 m/s above H_TD, so after 2 s of that the commanded thrust is scaled down, 7% a step, and the
+        # scale is kept for the rest of the landing.
+        if h > 0.0 and vr > -0.5:
+            mem["hov"] = mem.get("hov", 0) + 1
+            if mem["hov"] > 4:
+                mem["ks"] = max(0.5, mem.get("ks", 1.0) * 0.93)
+        else:
+            mem["hov"] = 0
+        a_r = a_r * mem.get("ks", 1.0)
         if a_r < 0.32 * f1 / m:
             if h > 30.0:
                 return {"throttle": 0.0, "pitch_deg": retro}     # slower than the profile: fall back onto it
             a_r = 0.32 * f1 / m
         a_t = clamp(-0.4 * vh, -0.6 * a_r, 0.6 * a_r)
         f_need = m * hypot(a_r, a_t)
-        n = int(clamp(ceil(f_need / f1), 1, 3))
+        n = int(clamp(ceil(f_need / f1), 1, min(3, n_eng)))
         thr = clamp(f_need / (n * f1), 0.32, 1.0)
         return {"throttle": thr, "active_engines": n, "pitch_deg": degrees(atan2(a_r, a_t))}
 

@@ -245,6 +245,10 @@ def test_catalog_fetched_at_most_every_5_minutes_and_kept_on_failure(tmp_path, m
         return MACRO
     monkeypatch.setattr(S, "fetch_catalog", fake_catalog)
     monkeypatch.setattr(S, "fetch_macro", fake_macro)
+
+    async def no_rfps(base_url):
+        return None
+    monkeypatch.setattr(S, "fetch_rfps", no_rfps)                     # no network in tests
     st = S.Strategist(conn, None, base_url="https://example.invalid", llm_every_s=600)
     asyncio.run(st.step(now=0))
     asyncio.run(st.step(now=60))

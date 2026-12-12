@@ -136,10 +136,21 @@ For each PR, ask "is there a simpler or cheaper way?" and leave the suggestion a
 
 ## Decisions log
 
-- Money plan: **power beaming at `meo_ring`** (proposed; Dev 4 and the team to confirm). Table below.
+- Money plan, as of 2:21 PM (tick 4,762): **two PowerSat-1T satellites are beaming from `geo_ring`.** The live record is issue #54; every figure below carries its tick.
+  - **What is earning:** `GeoSat-A` and `GeoSat-B` (one transmitter each), deployed at `geo_ring` at tick 4,727 and bound to `powersat_site_v3` at tick 4,733. Both read health 0.99 at tick 4,762. Beamed revenue went from $46,507 (tick 4,750) to $55,869 (tick 4,760), about $940 per tick.
+  - **How they got there:** three Heavy-3S launches from SPAXZ's public pad at `earth_alcantara`, each on a human's go or instruction recorded on #54.
+    - `H3S-1` reached `leo_freeflyer` with one kit (built at tick 4,110). Its burn to GEO was refused for lack of lox, so `PowerSat-1T-a` beamed from there. It earned $23,298 and is no longer in telemetry (tick 4,762).
+    - `H3S-2` reached `leo_equatorial` with two kits at tick 4,587. Its GEO burn was refused too, and debris destroyed the stage at tick 4,605. The two packed kits survived.
+    - `H3S-3` launched at tick 4,720, picked the kits up and delivered them to `geo_ring` at tick 4,723.
+  - **What it cost:** cash is $54,262 (tick 4,762), down from $2.72M (tick 3,350). NEV is $658,249, rank 85 of 106 (tick 4,754).
+  - **No further spend is approved.** Issue #114 sets the bar for any new one.
+  - **Market (tick 4,754):** `beamed_energy` 558 MWh supplied against a capacity of 137, $131 per MWh. `orbital_compute` 1,123 PFLOP against a capacity of 108, $80. Collision risk: `geo_ring` 10%, `meo_ring` 71%, every LEO shell and `sso_polar` 100%.
+  - The `meo_ring` proposal in the table below is **superseded**: `meo_ring` risk rose from about 1% (tick 1,855) to 67% (tick 3,033).
 - Home spaceport / azimuth: _(Dev 1 / Dev 4, at 10:45)_
 
-### Money plan table
+### Money plan table (12:17 PM snapshot, superseded)
+
+Kept as the record of the first comparison. Prices and debris have moved since; see the line above and issue #54.
 
 Live free data at tick 1,855–1,908 (12:17–12:19 PM): `/v1/catalog`, `/v1/market/macro`, `/v1/rfps`, `/v1/p2p/listings`, `/v1/leaderboard`, plus our own stream DB. Revenue is from `ground_segment/market.py`. No paid call was made.
 

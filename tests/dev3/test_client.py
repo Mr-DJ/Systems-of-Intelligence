@@ -78,4 +78,4 @@ def test_missing_token_or_url_is_refused():
 
 def test_there_is_no_way_to_call_paid_or_metered_endpoints():
     public = [n for n in dir(Client) if not n.startswith("_")]
-    assert sorted(public) == ["aclose", "from_env", "post_actions", "whoami"]
+    assert sorted(public) == ["aclose", "from_env", "listings", "post_actions", "whoami"]  # listings: a free public GET

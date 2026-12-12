@@ -60,12 +60,17 @@ def stream(db):
 
         epoch = 0
 
-        def receipt(self, tick, ok=True, summary=OK_SUMMARY, created_id=None, command_id=None, execute_tick=None):
+        def receipt(self, tick, ok=True, summary=OK_SUMMARY, created_id=None, command_id=None, execute_tick=None,
+                    queued_for_pass_tick=None):
             self.cursor(self.seq + 1)
+            import json
+            # the ingestor keeps the whole packet data here; queued_for_pass_tick has no column of its own
+            payload = {} if queued_for_pass_tick is None else {"queued_for_pass_tick": queued_for_pass_tick}
             with db:
                 db.execute("INSERT INTO action_receipts (stream_epoch, seq, tick, ok, created_id, summary, command_id, "
-                           "execute_tick, payload_json) VALUES (?,?,?,?,?,?,?,?,'{}')",
-                           (self.epoch, self.seq, tick, int(ok), created_id, summary, command_id, execute_tick))
+                           "execute_tick, payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
+                           (self.epoch, self.seq, tick, int(ok), created_id, summary, command_id, execute_tick,
+                            json.dumps(payload)))
 
         def new_epoch(self):
             self.epoch += 1
