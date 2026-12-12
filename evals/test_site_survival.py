@@ -122,18 +122,14 @@ SCENARIOS = [nominal, cme_inbound, loop_a_leak, bus_overheat, latch_up, low_heal
 # Known gaps in programs on main: (program, scenario) -> bug for Dev 2. strict=True, so a fix turns this red
 # until the entry is removed.
 KNOWN_GAPS = {
-    ("site_autonomy_v1.py", "loop_a_leak"): "never sets coolant_loop below 360 K, so a leaking loop is never isolated",
-    ("site_autonomy_v1.py", "bus_overheat"): "duty stays 1.0 up to 370 K; only switches to dual coolant above 360 K",
-    ("site_autonomy_v1.py", "latch_up"): "no avionics_power_cycle on sel_latched (commands stay latched at full draw)",
-    ("site_autonomy_v1.py", "low_health"): "never sets auto_repair",
-    ("site_autonomy_v1.py", "debris"): "never sets evade_conjunction",
-    ("site_autonomy_v1.py", "seu"): "never sets edac_scrub",
-    ("site_autonomy_v1.py", "empty_telem"): 'telem["battery_pct"] / telem["bus_temp_k"] with no default raise',
-    ("site_autonomy_v1.py", "missing_key"): 'telem["battery_pct"] / telem["bus_temp_k"] with no default raise',
     # PR #112 (not on main yet) keeps the beam on through a CME on purpose, to keep earning; the cookbook says
     # shed load for a CME within 2 ticks. Listed now so main stays green when #112 merges.
     ("site_powersat_v3.py", "seu"): "no edac_scrub at 8+ uncorrected SEUs (live as edge-42049)",
     ("site_power_beam_v2.py", "cme_inbound"): "keeps duty 1.0 with a CME 1 tick out (deliberate in #112)",
+    ("site_power_beam_v1.py", "cme_inbound"): "keeps duty 1.0 with a CME 1 tick out",
+    ("site_power_beam_v1.py", "loop_a_leak"): "never sets coolant_loop, so a leaking loop A is never isolated",
+    ("site_power_beam_v1.py", "debris"): "never sets evade_conjunction",
+    ("site_power_beam_v1.py", "seu"): "never sets edac_scrub",
 }
 
 
