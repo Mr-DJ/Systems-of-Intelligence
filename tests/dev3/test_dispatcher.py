@@ -136,3 +136,48 @@ def test_a_refused_batch_is_failed_and_does_not_block_the_next(db, spec):
     d.mark_sent(db, "m:fuel:10", 400, {"error": "bad request"})
     assert db.execute("SELECT outcome FROM actions_sent WHERE idempotency_key='m:fuel:10'").fetchone()[0] == "failed"
     assert d.next_to_send(db)["key"] == "m:launch:11"
+
+
+def test_the_timeout_runs_from_the_send_not_from_the_decision(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))   # decided at tick 10
+    d.next_to_send(db)
+    stream.pulse(30)                                              # held back; the POST lands at tick 30
+    d.mark_sent(db, "m:fuel:10", 200, {})
+    assert d.reconcile(db, 31) == []
+    stream.receipt(31)
+    assert [r.outcome for r in d.reconcile(db, 31)] == ["done"]
+
+
+def test_a_sent_batch_still_times_out_when_no_receipt_comes(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    stream.pulse(30)
+    d.mark_sent(db, "m:fuel:10", 200, {})
+    assert d.reconcile(db, 30 + d.RECEIPT_TIMEOUT_TICKS - 1) == []
+    assert [r.outcome for r in d.reconcile(db, 30 + d.RECEIPT_TIMEOUT_TICKS)] == ["timeout"]
+
+
+def test_a_store_and_forward_receipt_keeps_the_batch_open_until_it_executes(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "deploy", 10, [REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:deploy:10", 200, {})
+    stream.receipt(11, created_id="qcmd-36974", command_id="qcmd-36974", execute_tick=16)
+    assert d.reconcile(db, 16) == []
+    assert d.next_to_send(db) is None                             # nothing else goes out meanwhile
+    (res,) = d.reconcile(db, 17)
+    assert res.outcome == "done" and res.receipts[0]["queued"] is True
+    assert res.receipts[0]["created_id"] is None                  # a qcmd-* id is never passed on as an assembly id
+    assert res.receipts[0]["command_id"] == "qcmd-36974"
+
+
+def test_receipts_from_an_older_stream_epoch_are_not_matched(db, spec, stream):
+    stream.cursor(50)
+    stream.receipt(9), stream.receipt(9)                          # epoch 0, seq 51 and 52
+    stream.new_epoch()                                            # server restart: seq starts again
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {})
+    assert d.reconcile(db, 11) == []
+    stream.receipt(11, summary="new epoch receipt")
+    (res,) = d.reconcile(db, 11)
+    assert res.receipts[0]["summary"] == "new epoch receipt"

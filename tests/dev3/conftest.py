@@ -50,18 +50,28 @@ def stream(db):
         def cursor(self, seq):
             self.seq = seq
             with db:
-                db.execute("INSERT OR REPLACE INTO stream_cursor (id, stream_epoch, last_seq) VALUES (1, 0, ?)", (seq,))
+                db.execute("INSERT OR REPLACE INTO stream_cursor (id, stream_epoch, last_seq) VALUES (1, ?, ?)",
+                           (getattr(self, "epoch", 0), seq))
 
-        def receipt(self, tick, ok=True, summary="ok", created_id=None):
+        epoch = 0
+
+        def receipt(self, tick, ok=True, summary="ok", created_id=None, command_id=None, execute_tick=None):
             self.cursor(self.seq + 1)
             with db:
-                db.execute("INSERT INTO action_receipts (stream_epoch, seq, tick, ok, created_id, summary, payload_json) "
-                           "VALUES (0,?,?,?,?,?,'{}')", (self.seq, tick, int(ok), created_id, summary))
+                db.execute("INSERT INTO action_receipts (stream_epoch, seq, tick, ok, created_id, summary, command_id, "
+                           "execute_tick, payload_json) VALUES (?,?,?,?,?,?,?,?,'{}')",
+                           (self.epoch, self.seq, tick, int(ok), created_id, summary, command_id, execute_tick))
+
+        def new_epoch(self):
+            self.epoch += 1
+            self.seq = 0
+            with db:
+                db.execute("INSERT OR REPLACE INTO stream_cursor (id, stream_epoch, last_seq) VALUES (1, ?, 0)", (self.epoch,))
 
         def pulse(self, tick, **data):
             self.cursor(self.seq + 1)
             import json
             with db:
-                db.execute("INSERT INTO stream_packets (stream_epoch, seq, tick, kind, payload_json) VALUES (0,?,?,?,?)",
-                           (self.seq, tick, "telemetry_pulse", json.dumps({"tick": tick, **data})))
+                db.execute("INSERT INTO stream_packets (stream_epoch, seq, tick, kind, payload_json) VALUES (?,?,?,?,?)",
+                           (self.epoch, self.seq, tick, "telemetry_pulse", json.dumps({"tick": tick, **data})))
     return Stream()

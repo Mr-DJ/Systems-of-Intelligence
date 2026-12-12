@@ -7,7 +7,13 @@ the server deduplicates it. HTTP 200 only means queued; `reconcile()` decides th
 
 Receipts carry no idempotency key, so they are matched by order: the first N receipts after the stream
 cursor recorded when the batch was first sent. That is only sound with one batch outstanding at a time,
-which `next_to_send()` enforces.
+which `next_to_send()` enforces, and only while this daemon is the ONLY sender on the team token: a
+console click, an MCP `submit_actions` or a second daemon produces receipts that would be credited to
+our batch. Stop every other sender before arming (TEAM_PLAN one-sender rule).
+
+A store-and-forward receipt (`command_id` set) only says the command was queued for a comms pass. The
+batch stays open until its `execute_tick` has passed, and its `created_id` (a qcmd-* command id, not an
+assembly id) is never passed on.
 
 Nothing here touches the network.
 """
@@ -146,9 +152,15 @@ def enqueue(conn: sqlite3.Connection, batch: Batch) -> bool:
     return cur.rowcount == 1
 
 
-def _stream_cursor(conn: sqlite3.Connection) -> int:
-    row = conn.execute("SELECT last_seq FROM stream_cursor WHERE id = 1").fetchone()
-    return int(row[0]) if row else 0
+def _stream_cursor(conn: sqlite3.Connection) -> tuple[int, int]:
+    """(stream_epoch, last_seq) as last written by the ingestor."""
+    row = conn.execute("SELECT stream_epoch, last_seq FROM stream_cursor WHERE id = 1").fetchone()
+    return (int(row[0]), int(row[1])) if row else (0, 0)
+
+
+def _stream_tick(conn: sqlite3.Connection) -> int | None:
+    row = conn.execute("SELECT MAX(tick) FROM stream_packets").fetchone()
+    return row[0] if row else None
 
 
 def next_to_send(conn: sqlite3.Connection) -> dict | None:
@@ -163,35 +175,57 @@ def next_to_send(conn: sqlite3.Connection) -> dict | None:
         return None
     if row[3] is None:  # first attempt: receipts can only arrive after this point in the stream
         with conn:
-            conn.execute("UPDATE actions_sent SET after_seq = ? WHERE rowid = ?", (_stream_cursor(conn), row[0]))
+            conn.execute("UPDATE actions_sent SET after_seq = ? WHERE rowid = ?", (_stream_cursor(conn)[1], row[0]))
     return {"key": row[1], "actions": json.loads(row[2])}
 
 
 def mark_sent(conn: sqlite3.Connection, key: str, http_status: int, response) -> None:
-    """Record the server's answer. 200 = queued (await receipts); other 4xx = failed for good."""
+    """Record the server's answer. 200 = queued (await receipts); any other status = failed for good.
+
+    The tick at which the answer arrived is stored with it: the receipt timeout runs from the send,
+    not from the decision, because a batch can wait behind another one or behind retries.
+    """
     outcome = None if http_status == 200 else "failed"
+    stored = json.dumps({"sent_tick": _stream_tick(conn), "response": response}, default=str)[:4000]
     with conn:
         conn.execute("UPDATE actions_sent SET http_status = ?, response_json = ?, outcome = ? WHERE idempotency_key = ?",
-                     (http_status, json.dumps(response, default=str)[:4000], outcome, key))
+                     (http_status, stored, outcome, key))
+
+
+def _sent_tick(response_json: str | None, fallback: int) -> int:
+    try:
+        tick = json.loads(response_json or "{}").get("sent_tick")
+    except (ValueError, AttributeError):
+        tick = None
+    return fallback if tick is None else int(tick)
 
 
 def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = RECEIPT_TIMEOUT_TICKS) -> list[Resolved]:
     """Close queued batches from their receipts. Returns the batches resolved by this call."""
     resolved = []
+    epoch = _stream_cursor(conn)[0]
     rows = conn.execute(
-        "SELECT idempotency_key, mission, step, tick, after_seq, n_actions FROM actions_sent "
+        "SELECT idempotency_key, mission, step, tick, after_seq, n_actions, response_json FROM actions_sent "
         "WHERE http_status = 200 AND outcome IS NULL ORDER BY rowid"
     ).fetchall()
-    for key, mission, step, tick, after_seq, n in rows:
+    for key, mission, step, tick, after_seq, n, response_json in rows:
         receipts = [
-            {"seq": r[0], "tick": r[1], "ok": bool(r[2]), "created_id": r[3], "summary": r[4], "command_id": r[5]}
+            # A queued command's created_id is a qcmd-* id, not the thing it will create: don't pass it on.
+            {"seq": r[0], "tick": r[1], "ok": bool(r[2]), "created_id": None if r[5] else r[3], "summary": r[4],
+             "command_id": r[5], "queued": bool(r[5]), "execute_tick": r[6]}
             for r in conn.execute(
-                "SELECT seq, tick, ok, created_id, summary, command_id FROM action_receipts "
-                "WHERE seq > ? ORDER BY seq LIMIT ?", (after_seq or 0, n))
+                "SELECT seq, tick, ok, created_id, summary, command_id, execute_tick FROM action_receipts "
+                "WHERE stream_epoch = ? AND seq > ? ORDER BY seq LIMIT ?", (epoch, after_seq or 0, n))
         ]
         if len(receipts) == n:
-            outcome = "done" if all(r["ok"] for r in receipts) else "failed"
-        elif current_tick - tick >= timeout_ticks:
+            if not all(r["ok"] for r in receipts):
+                outcome = "failed"
+            else:
+                runs_at = [r["execute_tick"] or r["tick"] for r in receipts if r["queued"]]
+                if runs_at and current_tick <= max(runs_at):
+                    continue  # queued for a comms pass: not executed yet
+                outcome = "done"
+        elif current_tick - _sent_tick(response_json, tick) >= timeout_ticks:
             outcome = "timeout"
         else:
             continue
