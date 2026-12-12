@@ -151,6 +151,72 @@ def asset_case(name: str, sector: str, output: float, capex_usd: float, tick: in
             "revenue_to_match_end": rev * remaining, "ticks_remaining": remaining}
 
 
+def supply_slope_per_tick(samples: list[tuple[int, float]]) -> float:
+    """Least-squares growth of world supply per tick from (tick, tick_world_supply) samples; 0.0 with < 2."""
+    pts = sorted(set(samples))
+    if len(pts) < 2:
+        return 0.0
+    n = len(pts)
+    mt = sum(t for t, _ in pts) / n
+    mq = sum(q for _, q in pts) / n
+    den = sum((t - mt) ** 2 for t, _ in pts)
+    return sum((t - mt) * (q - mq) for t, q in pts) / den if den else 0.0
+
+
+def revenue_forecast(sector: str, output: float, tick: int, world_supply: float, cap_now: float,
+                     supply_slope: float = 0.0, our_supply: float = 0.0, base: float | None = None,
+                     start_tick: int | None = None, end_tick: int = MATCH_TICKS) -> dict:
+    """Revenue to `end_tick` for adding `output` per tick from `start_tick` (default now), when competitors'
+    supply keeps growing by `supply_slope` per tick and demand capacity follows q_cap() from the live value.
+    ASSUMPTION: linear supply growth (no saturation response by rivals); a 0 slope gives the flat case."""
+    start = tick if start_tick is None else start_tick
+    others0 = max(0.0, world_supply - our_supply)
+    total, price = 0.0, clearing_price(sector, others0 + our_supply + output, cap_now, base)
+    for t in range(start, end_tick):
+        others = max(0.0, others0 + supply_slope * (t - tick))
+        cap = q_cap(sector, t, cap_now, tick)
+        price = clearing_price(sector, others + our_supply + output, cap, base)
+        total += output * price
+    return {"sector": sector, "output_per_tick": output, "start_tick": start, "end_tick": end_tick,
+            "revenue_usd": total, "price_at_end": price, "supply_slope_per_tick": supply_slope}
+
+
+def launch_go_no_go(revenue_if_success_usd: float, hardware_at_risk_usd: float, propellant_usd: float,
+                    p_success: float | None = None) -> dict:
+    """Expected value of one launch of hardware we already own. Success earns the forecast revenue; failure
+    loses the hardware (it leaves NEV) and the propellant is spent either way.
+    EV(p) = p * revenue - (1 - p) * hardware - propellant;  break-even p = (hardware + propellant) / (revenue + hardware)."""
+    p_be = (hardware_at_risk_usd + propellant_usd) / (revenue_if_success_usd + hardware_at_risk_usd) \
+        if revenue_if_success_usd + hardware_at_risk_usd > 0 else 1.0
+    out = {"breakeven_p_success": p_be, "revenue_if_success_usd": revenue_if_success_usd,
+           "hardware_at_risk_usd": hardware_at_risk_usd, "propellant_usd": propellant_usd}
+    if p_success is not None:
+        out["p_success"] = p_success
+        out["expected_value_usd"] = (p_success * revenue_if_success_usd - (1 - p_success) * hardware_at_risk_usd
+                                     - propellant_usd)
+    return out
+
+
+def record_macro_sample(path: str, macro: dict) -> list[dict]:
+    """Append one /v1/market/macro sample to a local JSONL file (gitignored data/) and return all samples."""
+    import json
+    import os
+    sectors = sectors_of(macro)
+    row = {"tick": int(macro.get("tick", 0)),
+           "supply": {k: v["tick_world_supply"] for k, v in sectors.items()},
+           "cap": {k: v["demand_capacity"] for k, v in sectors.items()}}
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    rows = []
+    if os.path.exists(path):
+        with open(path) as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+    if not any(r["tick"] == row["tick"] for r in rows):
+        with open(path, "a") as f:
+            f.write(json.dumps(row) + "\n")
+        rows.append(row)
+    return rows
+
+
 def zero_g_margin(mids: dict[str, float], recipe: dict, product: str) -> dict:
     """Per-batch margin at Earth input asks vs the export index. Excludes launch and reentry return,
     which usually dominate: add them from the transfer and fill-cost tools."""
@@ -168,15 +234,58 @@ def radiator_rejection_kw(rated_kw: float, T_bus: float, T_sink: float) -> float
     return rated_kw * louver * (T_bus ** 4 - T_sink ** 4) / 9.190e9
 
 
+T_COMPUTE_FULL_K = 335.0   # compute_cluster runs at full speed in 218..335 K, derates linearly to 0 at 385 K
+T_DAMAGE_K = 395.0         # above this the bus loses 28% health per tick
+
+
+def compute_thermal_factor(T: float) -> float:
+    return 1.0 if 218.0 <= T <= 335.0 else (max(0.0, 1.0 - (T - 335.0) / 50.0) if 335.0 < T <= 385.0 else 0.0)
+
+
+def bus_equilibrium_k(heat_kw: float, rated_reject_kw: float, T_sink: float = 250.0) -> float:
+    """Bus temperature where total radiator rejection equals the heat load (steady state, MLI leak ignored).
+    Returns inf when even 600 K cannot reject the load (or there are no radiators)."""
+    if heat_kw <= 0:
+        return T_sink
+    if rated_reject_kw <= 0 or radiator_rejection_kw(rated_reject_kw, 600.0, T_sink) < heat_kw:
+        return math.inf
+    lo, hi = T_sink, 600.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if radiator_rejection_kw(rated_reject_kw, mid, T_sink) < heat_kw else (lo, mid)
+    return hi
+
+
+def max_duty_cycle(modules: dict[str, int], catalog_modules: list[dict], node: str = "leo_return",
+                   T_limit_k: float = T_COMPUTE_FULL_K, T_sink: float = 250.0) -> float:
+    """Largest `set_policy.duty_cycle` (0..1.5) that keeps the equilibrium bus temperature at or below
+    `T_limit_k`. Use it for an already-built station whose radiators can't be changed."""
+    def T_at(d: float) -> float:
+        return power_thermal_budget(modules, catalog_modules, node, T_sink=T_sink, duty_cycle=d)["T_bus_eq_k"]
+    if T_at(1.5) <= T_limit_k:
+        return 1.5
+    if T_at(0.0) > T_limit_k:
+        return 0.0
+    lo, hi = 0.0, 1.5
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if T_at(mid) <= T_limit_k else (lo, mid)
+    return lo
+
+
 def power_thermal_budget(modules: dict[str, int], catalog_modules: list[dict], node: str = "leo_return",
                          T_bus: float = 300.0, T_sink: float = 250.0, duty_cycle: float = 1.0) -> dict:
     """Steady-state check for a module list ({"compute_cluster": 1, "solar_array": 2, ...}):
-    orbit-average generation vs draw, heat vs rejection, and battery cover through eclipse."""
+    orbit-average generation vs draw, battery cover through eclipse, and the bus temperature where the
+    radiators reject exactly the heat generated (`T_bus_eq_k`). `reject_kw` is the rejection at the fixed
+    `T_bus` and is only indicative: radiators reject more as the bus warms (T^4), so judge thermal on
+    `T_bus_eq_k` against 335 K (compute starts to derate) and 395 K (damage)."""
     spec = {m["kind"]: m for m in catalog_modules}
     duty = sunlit_duty(node)
-    gen = draw = heat = rej = store = mass = cost = 0.0
+    gen = draw = heat = rej = rated = store = mass = cost = 0.0
     for kind, n in modules.items():
         m = spec[kind]
+        rated += n * m.get("heat_reject_kw", 0.0)
         solar = kind in ("solar_array", "solar_power_transmitter")
         gen += n * m.get("power_gen_kw", 0.0) * (duty if solar else 1.0)
         draw += n * m.get("power_draw_kw", 0.0) * duty_cycle
@@ -187,10 +296,12 @@ def power_thermal_budget(modules: dict[str, int], catalog_modules: list[dict], n
         mass += n * m.get("mass_t", 0.0)
         cost += n * m.get("import_cost", 0.0)
     eclipse_kwh = draw * SIM_HOURS_PER_TICK * (1.0 - duty)
-    return {"avg_gen_kw": gen, "draw_kw": draw, "heat_kw": heat, "reject_kw": rej,
+    T_eq = bus_equilibrium_k(heat, rated, T_sink)
+    return {"avg_gen_kw": gen, "draw_kw": draw, "heat_kw": heat, "reject_kw": rej, "rated_reject_kw": rated,
+            "T_bus_eq_k": T_eq, "compute_factor": compute_thermal_factor(T_eq),
             "storage_kwh": store, "eclipse_need_kwh": eclipse_kwh, "mass_t": mass, "import_cost_usd": cost,
-            "power_ok": gen >= draw, "thermal_ok": rej >= heat, "eclipse_ok": store >= eclipse_kwh,
-            "ok": gen >= draw and rej >= heat and store >= eclipse_kwh}
+            "power_ok": gen >= draw, "thermal_ok": T_eq <= T_COMPUTE_FULL_K, "eclipse_ok": store >= eclipse_kwh,
+            "ok": gen >= draw and T_eq <= T_COMPUTE_FULL_K and store >= eclipse_kwh}
 
 
 # --------------------------------------------------------------------------- spaceports
@@ -237,10 +348,14 @@ def nev(cash: float, escrow: float = 0.0, active_offearth: float = 0.0, wrecks: 
 
 
 # --------------------------------------------------------------------------- report
+def sectors_of(macro: dict) -> dict:
+    return macro.get("sectors") or macro["macro_economy"]["sectors"]
+
+
 def money_plan(catalog: dict, macro: dict, our_supply: dict[str, float] | None = None) -> list[dict]:
     """Revenue cases for the orbital money options at the live tick and live demand."""
     tick = int(catalog["tick"])
-    sectors = macro.get("sectors") or macro["macro_economy"]["sectors"]
+    sectors = sectors_of(macro)
     ours = our_supply or {}
     mods = {m["kind"]: m for m in catalog["modules"]}
     cases = [
@@ -272,6 +387,7 @@ def _main(argv: list[str] | None = None) -> None:
     ap.add_argument("--base-url", default="https://space-race.durableintel.com")
     ap.add_argument("--target", default="leo_equatorial", help="Earth shell for the spaceport ranking")
     ap.add_argument("--top", type=int, default=8)
+    ap.add_argument("--samples", default="data/macro_samples.jsonl", help="local macro history for the supply trend")
     a = ap.parse_args(argv)
     cat = httpx.get(f"{a.base_url}/v1/catalog", timeout=30).json()
     macro = httpx.get(f"{a.base_url}/v1/market/macro", timeout=30).json()
@@ -283,6 +399,16 @@ def _main(argv: list[str] | None = None) -> None:
     for c in money_plan(cat, macro):
         print(f"  {c['asset']:38s} {c['output_per_tick']:5.2f} {c['unit']:10s} ${c['revenue_per_tick']:>7,.0f}/tick"
               f"  payback {c['payback_ticks']:6.1f} ticks  to end ${c['revenue_to_match_end'] / 1e6:5.1f}M")
+    samples = record_macro_sample(a.samples, macro)
+    tick = int(cat["tick"])
+    print(f"\nForecast to match end ({len(samples)} macro samples in {a.samples}; supply trend is linear):")
+    for c in money_plan(cat, macro):
+        s = sectors_of(macro)[c["sector"]]
+        slope = supply_slope_per_tick([(r["tick"], r["supply"][c["sector"]]) for r in samples])
+        f = revenue_forecast(c["sector"], c["output_per_tick"], tick, s["tick_world_supply"], s["demand_capacity"],
+                             slope, base=s["base_price_usd"])
+        print(f"  {c['asset']:38s} supply {slope:+6.3f}/tick  to end ${f['revenue_usd'] / 1e6:5.1f}M"
+              f"  price now ${c['price']:,.0f} -> end ${f['price_at_end']:,.0f}")
     print(f"\nSpaceports for {a.target} (Mk-I shape methalox/hydrolox fill, dv and weather):")
     for r in rank_spaceports(cat, a.target)[: a.top]:
         fill = f"${r['fill_cost_usd']:,.0f}" if r["fill_cost_usd"] is not None else "n/a"
