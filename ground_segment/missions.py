@@ -13,7 +13,10 @@ Money and safety rules enforced here:
   * the paid steps ("fuel", "launch", "onward") are sent only after a person approves that step for that
     mission; "onward" can be approved before launch, so the stop at the first node is as short as possible;
   * no fuel purchase below the cash floor;
-  * launch only when home weather is `clear`; `weather_override` is never sent;
+  * launch only when home weather is `clear`; `weather_override` is never sent. From another spaceport
+    (`spaceport_id`) the home sky says nothing, so there the server's own safe scrub is relied on: with
+    weather_override unset a launch "aborts safely on pad during scrub", the batch fails and the mission
+    goes to HOLD for a person;
   * nothing is retried automatically: a failed or unanswered batch parks the mission in HOLD.
 
 Mission data (JSON):
@@ -32,6 +35,12 @@ Mission data (JSON):
               `windows`): the burn is sent only `lead_ticks` before a departure tick, never late; when every
               window is past the mission goes to HOLD. The launch then also waits for the "onward" approval, unless stopover_wait_ok is true
   deploy_kit, deploy_label, site_program                      unpack a kit at the final node, then bind autonomy
+  spaceport_id   launch site (an Earth spaceport id), optional; default: wherever the vehicle is, the home pad.
+                 When the vehicle is elsewhere, a paid "transfer" step (`earth_surface_transfer`, needs its
+                 own approval) moves it there first; fuel is bought at that spaceport's market, and the launch
+                 goes only with the vehicle at that spaceport. Using a rival's public pad is assumed to be
+                 automatic (their tariff is machine-payable): NOT VERIFIED, the docs do not say.
+  transfer_also  ["asm-..."]  more idle Earth assemblies moved to `spaceport_id` in the same transfer batch
   cash_floor  minimum cash to keep                            default CASH_FLOOR
   payload_t   tonnes carried, checked against the qualified envelope        optional
   qualified   {"flight_id", "program_id", "max_payload_t"}    set by `qualify`; required to launch
@@ -54,7 +63,7 @@ queued onward burn.
 
 CLI (never sends anything itself; the armed daemon does):
   python -m ground_segment.missions add <mission_id> '<json>'
-  python -m ground_segment.missions approve <mission_id> fuel|launch|onward
+  python -m ground_segment.missions approve <mission_id> transfer|fuel|launch|onward
   python -m ground_segment.missions resume <mission_id>
   python -m ground_segment.missions qualify <mission_id> <flight_id> <max_payload_t>
   python -m ground_segment.missions windows <mission_id> '[{"depart_tick": N, "tof_hours": H}, ...]'
@@ -78,7 +87,7 @@ MISSING_ASSEMBLY_TICKS = 40
 # quarantines the outbox, and all of that must be over before the onward burn is due.
 BIND_AT_STOPOVER_MIN_WAIT = RECEIPT_TIMEOUT_TICKS + QUARANTINE_TICKS + 4
 STOPOVER_MISSING_TICKS = 5  # a craft gone from telemetry at the stopover was most likely destroyed there
-PAID_STEPS = ("fuel", "launch", "onward")
+PAID_STEPS = ("transfer", "fuel", "launch", "onward")
 ACTIVE = ("PLANNED", "FUELED", "AWAITING_WEATHER", "LAUNCHED", "IN_TRANSIT", "AT_STOPOVER", "ARRIVED")
 GOOD_FLIGHT = ("success", "orbit_achieved")
 MIN_PERIAPSIS_M = 145_000  # PHYSICS_SPEC minimum stable periapsis
@@ -184,6 +193,8 @@ def launch_no_go(m: Mission, snapshot: dict, evidence: dict) -> list[str]:
         reasons.append(f"vehicle {d['assembly_id']} is not in telemetry")
     elif vehicle.get("in_transit"):
         reasons.append(f"vehicle {d['assembly_id']} is in transit, not on the pad")
+    elif d.get("spaceport_id") and vehicle.get("node_id") != d["spaceport_id"]:
+        reasons.append(f"vehicle {d['assembly_id']} is at {vehicle.get('node_id')}, not at the launch site {d['spaceport_id']}")
     elif vehicle.get("health") is not None and vehicle["health"] < MIN_LAUNCH_HEALTH:
         reasons.append(f"vehicle health {vehicle['health']} is below {MIN_LAUNCH_HEALTH}")
     latest = evidence.get("stream_tick")
@@ -194,13 +205,38 @@ def launch_no_go(m: Mission, snapshot: dict, evidence: dict) -> list[str]:
     return reasons
 
 
+def _away(d: dict, snapshot: dict) -> bool:
+    """True when the mission launches from a spaceport other than home, so the home sky does not apply."""
+    return bool(d.get("spaceport_id")) and d["spaceport_id"] != snapshot.get("home_spaceport_id")
+
+
+def _at_site(d: dict, snapshot: dict) -> bool:
+    """The vehicle is idle at the launch site (always true for a home launch with no spaceport_id)."""
+    if not d.get("spaceport_id"):
+        return True
+    v = _assembly(snapshot, d["assembly_id"])
+    return bool(v) and not v.get("in_transit") and v.get("node_id") == d["spaceport_id"]
+
+
+def _transfer_actions(d: dict, snapshot: dict) -> list[dict]:
+    """earth_surface_transfer for the vehicle (and `transfer_also`) from where telemetry has it to spaceport_id."""
+    actions = []
+    for aid in [d["assembly_id"], *d.get("transfer_also", [])]:
+        a = _assembly(snapshot, aid)
+        if a and not a.get("in_transit") and a.get("node_id") and a["node_id"] != d["spaceport_id"]:
+            actions.append({"kind": "earth_surface_transfer", "assembly_id": aid,
+                            "from_spaceport": a["node_id"], "to_spaceport": d["spaceport_id"]})
+    return actions
+
+
 def _fuel_actions(d: dict) -> list[dict]:
     actions = []
+    market = d.get("spaceport_id") or "earth"  # "earth" is the server's alias for the home spaceport
     for commodity, tonnes in d.get("buy", d.get("fuel", {})).items():
         left = float(tonnes)
         while left > 1e-9:  # the server caps one spot_trade at 500 t
             part = min(left, MAX_SPOT_TRADE_T)
-            actions.append({"kind": "spot_trade", "node_id": "earth", "commodity": commodity, "delta_tonnes": part})
+            actions.append({"kind": "spot_trade", "node_id": market, "commodity": commodity, "delta_tonnes": part})
             left -= part
     refuel = {"kind": "refuel_assembly", "assembly_id": d["assembly_id"]}
     refuel.update({f"{c}_tonnes": float(t) for c, t in d.get("fuel", {}).items() if c in PROPELLANTS and t > 0})
@@ -216,10 +252,19 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
     d = m.data
     approved = d.get("approved", [])
     if m.state == "PLANNED":
+        if not _at_site(d, snapshot):
+            # Move the vehicle first. Once sent, wait for telemetry to show it at the site (2..10 ticks).
+            if d.get("transfer_sent") or "transfer" not in approved:
+                return None
+            if snapshot.get("cash", 0.0) < d.get("cash_floor", CASH_FLOOR):
+                return None
+            actions = _transfer_actions(d, snapshot)
+            return Step("transfer", actions) if actions else None
         if "fuel" in approved and snapshot.get("cash", 0.0) >= d.get("cash_floor", CASH_FLOOR):
             return Step("fuel", _fuel_actions(d))
     elif m.state == "AWAITING_WEATHER":
-        clear = (snapshot.get("home_weather") or {}).get("clearance") == "clear"
+        # Away from home the home sky is the wrong one; the server's safe scrub covers that launch instead.
+        clear = _away(d, snapshot) or (snapshot.get("home_weather") or {}).get("clearance") == "clear"
         # A craft waiting at the stopover for a person is exposed to debris there, so with an onward leg
         # the launch goes only once the onward burn is approved too (or the wait is accepted explicitly).
         onward_ready = not d.get("onward") or "onward" in approved or d.get("stopover_wait_ok")
@@ -284,6 +329,8 @@ def on_batch(m: Mission, step: str, outcome: str, receipts: tuple[dict, ...] = (
         why = "; ".join(r.get("summary") or "" for r in receipts if not r.get("ok")) or "no receipt"
         return _hold(m, f"{step} {outcome}: {why}")
     d = m.data
+    if step == "transfer" and m.state == "PLANNED":
+        return replace(m, data={**d, "transfer_sent": True})
     if step == "fuel" and m.state == "PLANNED":
         return replace(m, state="FUELED")
     if step == "launch" and m.state == "AWAITING_WEATHER":
@@ -432,6 +479,8 @@ def resume(conn: sqlite3.Connection, mission_id: str) -> Mission:
     if m is None or m.state != "HOLD":
         raise ValueError(f"mission {mission_id!r} is not on HOLD")
     step = {"PLANNED": "fuel", "AWAITING_WEATHER": "launch", "AT_STOPOVER": "onward"}.get(m.data.get("hold_from"))
+    if step == "fuel" and str(m.data.get("hold_reason", "")).startswith("transfer "):
+        step = "transfer"
     data = {k: v for k, v in m.data.items() if k not in ("hold_from", "hold_reason")}
     data["approved"] = [s for s in data.get("approved", []) if s != step]
     m = replace(m, state=m.data.get("hold_from", "PLANNED"), data=data)
