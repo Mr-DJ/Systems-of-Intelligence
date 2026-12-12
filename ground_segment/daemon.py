@@ -212,6 +212,51 @@ class Policies:
             p.on_resolved(resolved, conn)
 
 
+# ---------------------------------------------------------------- pricing from the public board
+#
+# No price here is chosen by a person or a model. The rule is the "greedy" entrant of the 2017 INFORMS
+# dynamic pricing challenge (van de Geer et al., arXiv:1804.03219): match the lowest competitor price.
+# In that study's eight-seller market it came second of eight and the learning bandits came last, and
+# we have no sales to learn from anyway. The only human input is the floor below which we do not sell.
+
+@dataclass(frozen=True)
+class Quote:
+    price: float
+    matched: dict | None   # the competitor listing whose price was matched (None when the floor decided)
+    considered: int        # competitor listings that were comparable
+    floor: float
+
+
+def board_quote(listings: list[dict], *, service_kind: str, own_company_id: str, floor: float,
+                nodes: frozenset[str] | set[str] | None = None, max_price: float | None = None) -> Quote | None:
+    """The price to post for `service_kind`: the lowest comparable competitor listing, never under `floor`.
+
+    Comparable = same service kind, another company, a positive price, and (when given) a node in `nodes`
+    and a price at or under `max_price` (the board mixes per-launch pad fees with per-tonne rides).
+    Returns None when no competitor is comparable: with no data there is no price, and nothing is posted.
+    """
+    rivals = [x for x in listings
+              if x.get("service_kind") == service_kind and x.get("company_id") != own_company_id
+              and isinstance(x.get("unit_price"), (int, float)) and not isinstance(x.get("unit_price"), bool)
+              and x["unit_price"] > 0
+              and (nodes is None or x.get("node_id") in nodes)
+              and (max_price is None or x["unit_price"] <= max_price)]
+    if not rivals:
+        return None
+    lowest = min(rivals, key=lambda x: (x["unit_price"], str(x.get("id"))))  # the id breaks ties the same way every time
+    if lowest["unit_price"] < floor:
+        return Quote(float(floor), None, len(rivals), float(floor))
+    return Quote(float(lowest["unit_price"]), lowest, len(rivals), float(floor))
+
+
+def pad_tariff_actions(quote: Quote, spaceport_id: str, description: str) -> list[list[dict]]:
+    """Two one-action batches, so a refused tariff does not take the listing with it."""
+    return [[{"kind": "set_earth_pad_tariff", "spaceport_id": spaceport_id, "public_access": True,
+              "launch_fee_usd": quote.price}],
+            [{"kind": "publish_service_listing", "service_kind": "launch_rideshare", "node_id": spaceport_id,
+              "unit_price": quote.price, "capacity": 1.0, "description": description}]]
+
+
 def log(event: str, **fields) -> None:
     print(json.dumps({"service": "daemon", "event": event, **fields}, default=str), flush=True)
 
@@ -332,7 +377,39 @@ async def run(policy=None, *, armed: bool | None = None) -> None:
         conn.close()
 
 
+async def _quote(argv: list[str]) -> int:
+    """`python -m ground_segment.daemon quote <floor_usd> [max_price_usd] [node,node,...]`
+    One free GET of the public board; prints the pad fee the rule gives and the actions. Sends nothing."""
+    if not argv:
+        print("usage: quote <floor_usd> [max_price_usd] [node,node,...]   (the floor is a human decision)")
+        return 2
+    load_env()
+    client = Client.from_env()
+    try:
+        status, me = await client.whoami()
+        status2, board = await client.listings()
+    finally:
+        await client.aclose()
+    if status != 200 or status2 != 200:
+        print(json.dumps({"error": "could not read whoami or listings", "status": [status, status2]}))
+        return 1
+    quote = board_quote(board.get("listings", []), service_kind="launch_rideshare", own_company_id=me["company_id"],
+                        floor=float(argv[0]), max_price=float(argv[1]) if len(argv) > 1 else None,
+                        nodes=set(argv[2].split(",")) if len(argv) > 2 else None)
+    if quote is None:
+        print(json.dumps({"tick": board.get("tick"), "quote": None, "why": "no comparable competitor listing"}))
+        return 0
+    port = me.get("home_spaceport_id")
+    print(json.dumps({"tick": board.get("tick"), "price": quote.price, "floor": quote.floor,
+                      "considered": quote.considered, "matched": quote.matched,
+                      "batches": pad_tariff_actions(quote, port, f"{port} pad access, per launch")}, indent=1))
+    return 0
+
+
 if __name__ == "__main__":
+    import sys
+    if sys.argv[1:2] == ["quote"]:
+        sys.exit(asyncio.run(_quote(sys.argv[2:])))
     try:
         asyncio.run(run())
     except KeyboardInterrupt:
