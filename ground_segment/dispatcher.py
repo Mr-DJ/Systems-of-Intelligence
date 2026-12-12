@@ -37,9 +37,16 @@ MAX_SPOT_TRADE_T = 500.0
 MAX_SOURCE_BYTES = 24_576
 RECEIPT_TIMEOUT_TICKS = 8
 STALE_TICKS = 8        # an unsent batch older than this is dropped, never sent
+# Steps decided from conditions that hold for one tick only (launch weather, the onward burn's window).
+# Their batch is posted on the tick it was decided or not at all: a retry on a later tick would launch
+# into weather nobody checked, or run the burn after its window.
+SAME_TICK_STEPS = ("launch", "onward")
+_EXPIRED = ("(? - tick >= ? OR (step IN (%s) AND ? > tick))" % ", ".join("'%s'" % x for x in SAME_TICK_STEPS))
 DEDUP_RECEIPT_TICKS = 2  # receipts of an already-queued batch arrive within this many ticks
 QUARANTINE_TICKS = 16  # after a timeout, send nothing for one stream-retention window
 _KEY_PART = re.compile(r"^[A-Za-z0-9_.\-]+$")
+# What a burn's own receipt looks like: "Launched asm-1 -> leo_return (...)" (ICD 5.1), "ORBIT ACHIEVED (flt-...)".
+_LAUNCH_RECEIPT = re.compile(r"^\s*(launched\b|orbit achieved\b)", re.IGNORECASE)
 _ENUM_TYPES = {"Commodity": "commodities", "FlightPhase": "flight_phases", "ModuleKind": "modules",
                "PropellantType": "propellants"}
 
@@ -254,11 +261,13 @@ def next_to_send(conn: sqlite3.Connection) -> dict | None:
         if since is not None and now - since < QUARANTINE_TICKS:
             return None
     row = conn.execute(
-        "SELECT rowid, idempotency_key, actions_json, after_seq FROM actions_sent "
+        "SELECT rowid, idempotency_key, actions_json, after_seq, step, tick FROM actions_sent "
         "WHERE http_status IS NULL AND outcome IS NULL ORDER BY rowid LIMIT 1"
     ).fetchone()
     if row is None:
         return None
+    if row[4] in SAME_TICK_STEPS and now is not None and now > row[5]:
+        return None  # its tick is over: reconcile closes it on the next pass, nothing later jumps ahead of it
     if row[3] is None:  # first attempt: receipts can only arrive after this point in the stream
         with conn:
             conn.execute("UPDATE actions_sent SET after_seq = ? WHERE rowid = ?", (_stream_cursor(conn)[1], row[0]))
@@ -317,9 +326,17 @@ def _wording(action: dict) -> str | None:
     return None
 
 
+# How ok receipts of the kinds in _wording start. An action of any other kind never takes one of these.
+_OTHER_KINDS = r"\s*(bought|sold|refuel\w*|deployed|bound)\b"
+
+
 def _fits(action: dict, receipt: dict) -> bool:
     """Could this receipt be the answer to this action? Failures and queue notices have free wording,
     so those are taken by order."""
+    # The cancel of a queued burn must never take that burn's own receipt as its success (PR #94 review).
+    if action.get("kind") == "cancel_queued_command" and receipt["ok"] and not receipt["queued"] \
+            and _LAUNCH_RECEIPT.search(receipt["summary"] or ""):
+        return False
     if receipt["queued"]:
         return True
     if not receipt["ok"]:
@@ -327,9 +344,13 @@ def _fits(action: dict, receipt: dict) -> bool:
         named = set(re.findall(r"\b(?:asm|kit|gnc|edge|bp)[-_][\w-]+", receipt["summary"] or ""))
         ours = {str(v) for v in action.values() if isinstance(v, str)} | {k for v in action.values()
                                                                         if isinstance(v, list) for k in map(str, v)}
-        return not named or bool(named & ours)
+        # Only a kind with recorded wording may skip it and wait for its own receipt. A kind without
+        # (a launch) would then take the next ok receipt from anyone and close a failed launch as done.
+        return not named or bool(named & ours) or _wording(action) is None
     wording = _wording(action)
-    return wording is None or re.search(wording, receipt["summary"] or "", re.IGNORECASE) is not None
+    if wording is None:  # no recorded wording: by order, but never a receipt that is plainly another kind's
+        return re.match(_OTHER_KINDS, receipt["summary"] or "", re.IGNORECASE) is None
+    return re.search(wording, receipt["summary"] or "", re.IGNORECASE) is not None
 
 
 def match_receipts(actions: list[dict], receipts: list[dict], last_first_tick: int,
@@ -376,7 +397,7 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
     resolved = []
     for key, mission, step in conn.execute(
             "SELECT idempotency_key, mission, step FROM actions_sent WHERE http_status IS NULL AND outcome IS NULL "
-            "AND after_seq IS NULL AND ? - tick >= ? ORDER BY rowid", (current_tick, STALE_TICKS)).fetchall():
+            f"AND after_seq IS NULL AND {_EXPIRED} ORDER BY rowid", (current_tick, STALE_TICKS, current_tick)).fetchall():
         with conn:
             conn.execute("UPDATE actions_sent SET outcome = 'stale' WHERE idempotency_key = ?", (key,))
         resolved.append(Resolved(key, mission, step, "stale", ()))
@@ -384,7 +405,7 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
     # much later would act on old conditions, so stop and report it as unknown.
     for key, mission, step in conn.execute(
             "SELECT idempotency_key, mission, step FROM actions_sent WHERE http_status IS NULL AND outcome IS NULL "
-            "AND after_seq IS NOT NULL AND ? - tick >= ? ORDER BY rowid", (current_tick, STALE_TICKS)).fetchall():
+            f"AND after_seq IS NOT NULL AND {_EXPIRED} ORDER BY rowid", (current_tick, STALE_TICKS, current_tick)).fetchall():
         with conn:
             conn.execute("UPDATE actions_sent SET outcome = 'timeout', response_json = ? WHERE idempotency_key = ?",
                          (json.dumps({"timeout_tick": current_tick, "never_answered": True}), key))
@@ -416,16 +437,21 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
         last_first_tick = sent_tick + DEDUP_RECEIPT_TICKS if deduplicated else 2**62
         candidates = [
             {"seq": r[0], "tick": r[1], "ok": bool(r[2]), "created_id": None if r[5] else r[3], "summary": r[4],
-             "command_id": r[5], "queued": bool(r[5]), "execute_tick": r[6]}
+             "command_id": r[5], "queued": bool(r[5]), "execute_tick": r[6],
+             "queued_for_pass_tick": _stored(r[7]).get("queued_for_pass_tick") if r[5] else None}
             for r in conn.execute(
-                "SELECT seq, tick, ok, created_id, summary, command_id, execute_tick FROM action_receipts "
+                "SELECT seq, tick, ok, created_id, summary, command_id, execute_tick, payload_json FROM action_receipts "
                 "WHERE stream_epoch = ? AND seq > ? AND tick >= ? ORDER BY seq LIMIT 2000",
                 (epoch, after_seq or 0, first_tick))
         ]
         receipts = match_receipts(actions, candidates, last_first_tick, used)
         waiting = [r for r in receipts if r["pending"]]
         if len(receipts) == len(actions) and waiting and not stored.get("accepted"):
-            response_json = json.dumps({**_stored(response_json), "accepted": True})  # frees the outbox
+            # "accepted" frees the outbox; "queued" lets a mission see the queue notice (missions.py cancels
+            # an onward burn queued to run after its window).
+            response_json = json.dumps({**_stored(response_json), "accepted": True, "queued": [
+                {"seq": r["seq"], "command_id": r["command_id"], "execute_tick": r["execute_tick"],
+                 "queued_for_pass_tick": r.get("queued_for_pass_tick")} for r in waiting]})
             with conn:
                 conn.execute("UPDATE actions_sent SET response_json = ? WHERE idempotency_key = ?", (response_json, key))
         if len(receipts) == len(actions) and not waiting:
@@ -447,3 +473,16 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
                          (outcome, json.dumps(stored), key))
         resolved.append(Resolved(key, mission, step, outcome, tuple(receipts)))
     return resolved
+
+
+def close_cancelled(conn: sqlite3.Connection, key: str, receipt_seqs: list[int]) -> None:
+    """Close an accepted batch whose queued command is being cancelled. reconcile stops matching receipts
+    to it (the cancel's own receipt could otherwise be taken as its execution receipt), and its queue
+    notice stays owned. Outcome 'cancelled'; the mission has already marked it applied."""
+    row = conn.execute("SELECT response_json FROM actions_sent WHERE idempotency_key = ? AND outcome IS NULL",
+                       (key,)).fetchone()
+    if row is None:
+        return
+    with conn:
+        conn.execute("UPDATE actions_sent SET outcome = 'cancelled', response_json = ? WHERE idempotency_key = ?",
+                     (json.dumps({**_stored(row[0]), "receipt_seqs": receipt_seqs}), key))

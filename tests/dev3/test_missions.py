@@ -280,7 +280,7 @@ class Ground:
 
 def test_a_mission_runs_from_planned_to_deployed_on_pulses_and_receipts(db, stream, mission_spec):
     ms.add(db, "m1", {**BASE, "fuel": {"lox": 10.0}, "kits": ["kit-a"], "deploy_kit": "kit-a",
-                      "deploy_label": "Site-1", "site_program": "edge-1"})
+                      "deploy_label": "Site-1", "site_program": "edge-1", "launch_gate": "waived"})
     g = Ground(db, stream, mission_spec)
     assert g.tick(10) == []  # nothing approved yet
     ms.approve(db, "m1", "fuel")
@@ -288,7 +288,7 @@ def test_a_mission_runs_from_planned_to_deployed_on_pulses_and_receipts(db, stre
     assert g.tick(11) == ["m1:fuel:11"]
     stream.receipt(12, summary="bought 10.00t lox at earth_kourou for $1330 ($133/t)")
     stream.receipt(12, summary="refueled asm-1 at earth_kourou: onboard now 10.00t total")
-    assert g.tick(12) == ["m1:launch:12"]  # fuel done -> FUELED -> AWAITING_WEATHER -> clear: launch
+    assert g.tick(12, assemblies=[asm("earth_kourou")]) == ["m1:launch:12"]  # fuel done -> FUELED -> AWAITING_WEATHER -> clear: launch
     assert g.state() == "AWAITING_WEATHER"
     assert g.tick(13) == []  # the launch batch is still waiting for its receipt
     stream.receipt(14, summary="Launched", created_id="tr-1")
@@ -362,12 +362,13 @@ def test_a_crash_between_reconcile_and_the_mission_update_does_not_buy_again(db,
 
 
 def test_a_weather_scrub_delays_the_launch_until_a_clear_pulse(db, stream, mission_spec):
-    ms.add(db, "m1", {**BASE, "approved": ["launch"]})
+    ms.add(db, "m1", {**BASE, "approved": ["launch"], "launch_gate": "waived"})
     ms.save(db, ms.replace(ms.load(db, "m1"), state="AWAITING_WEATHER"))
     g = Ground(db, stream, mission_spec)
-    assert g.tick(10, home_weather={"clearance": "scrub"}) == []
-    assert g.tick(11, home_weather={"clearance": "caution"}) == []
-    assert g.tick(12, home_weather=CLEAR) == ["m1:launch:12"]
+    pad = [asm("earth_kourou")]
+    assert g.tick(10, home_weather={"clearance": "scrub"}, assemblies=pad) == []
+    assert g.tick(11, home_weather={"clearance": "caution"}, assemblies=pad) == []
+    assert g.tick(12, home_weather=CLEAR, assemblies=pad) == ["m1:launch:12"]
 
 
 def test_a_transfer_time_is_passed_to_the_launch_when_the_mission_has_one():
@@ -516,6 +517,144 @@ def test_a_craft_lost_at_the_stopover_raises_an_alert_through_the_daemon(db, str
 
 def test_the_onward_burn_waits_for_its_departure_tick():
     m = mission("AT_STOPOVER", destination_node="sso_polar", onward={**ONWARD, "depart_tick": 2787}, approved=["onward"])
-    assert next_step(m, snap(2786)) is None
-    assert next_step(m, snap(2787)).name == "onward"
-    assert "depart_tick" not in next_step(m, snap(2787)).actions[0]
+    assert next_step(m, snap(2785)) is None
+    assert next_step(m, snap(2786)).name == "onward"  # one tick ahead: it executes on the next tick
+    assert "depart_tick" not in next_step(m, snap(2786)).actions[0]
+    assert next_step(m, snap(2787)) is None  # late: never sent
+
+
+# ---------------------------------------------------------------- waiting at the stopover (#41)
+
+def waiting(**data):
+    return mission("AT_STOPOVER", destination_node="sso_polar", onward={**ONWARD, "depart_tick": 2787},
+                   approved=["onward"], craft_program="edge-1", **data)
+
+
+def test_a_craft_that_must_wait_at_the_stopover_gets_a_site_program_bound_first():
+    step = next_step(waiting(), snap(2700))
+    assert step.name == "bind-craft"
+    assert step.actions == [{"kind": "bind_site_autonomy", "assembly_id": "asm-1", "program_id": "edge-1"}]
+    assert dispatcher.validate_action(step.actions[0], dispatcher.load_spec()) == []
+
+
+def test_the_bind_is_sent_once_and_then_the_mission_waits_for_the_window():
+    m = on_batch(waiting(), "bind-craft", "done")
+    assert m.state == "AT_STOPOVER" and next_step(m, snap(2701)) is None
+    assert next_step(m, snap(2786)).name == "onward"
+
+
+def test_a_failed_bind_does_not_hold_the_mission_or_block_the_burn():
+    m = on_batch(waiting(), "bind-craft", "failed", ({"ok": False, "summary": "unknown program"},))
+    assert m.state == "AT_STOPOVER" and m.data["craft_bind"] == "failed"
+    assert next_step(m, snap(2700)) is None
+    assert next_step(m, snap(2786)).name == "onward"
+
+
+@pytest.mark.parametrize("tick", [2786 - ms.BIND_AT_STOPOVER_MIN_WAIT + 1, 2786, 2800])
+def test_the_bind_is_skipped_when_the_window_is_open_or_about_to_open(tick):
+    step = next_step(waiting(), snap(tick))
+    assert step is None or step.name == "onward"
+
+
+def test_no_bind_is_sent_without_a_craft_program():
+    m = mission("AT_STOPOVER", destination_node="sso_polar", onward={**ONWARD, "depart_tick": 2787}, approved=["onward"])
+    assert next_step(m, snap(2700)) is None
+
+
+def test_the_bind_addresses_the_same_assembly_as_the_onward_burn():
+    m = mission("AT_STOPOVER", destination_node="sso_polar", approved=["onward"], craft_program="edge-1",
+                onward={**ONWARD, "depart_tick": 2787, "assembly_id": "asm-2"})
+    assert next_step(m, snap(2700)).actions[0]["assembly_id"] == "asm-2"
+    assert next_step(on_batch(m, "bind-craft", "done"), snap(2786)).actions[0]["assembly_id"] == "asm-2"
+
+
+def _fly_the_wait(db, stream, wait):
+    """Armed loop from arrival at tick 1000 to past the window, with no receipt ever arriving."""
+    ms.save(db, mission("AT_STOPOVER", destination_node="sso_polar", approved=["onward"], craft_program="edge-1",
+                        stopover_tick=1000, onward={**ONWARD, "depart_tick": 1000 + wait}))
+    ground = Ground(db, stream, dispatcher.load_spec())
+    for tick in range(1000, 1000 + wait + 3):
+        ground.tick(tick, assemblies=[asm("sso_polar")])
+    return sent(db, "SELECT step, http_status FROM actions_sent ORDER BY rowid")
+
+
+@pytest.mark.parametrize("wait", [3, 5, 10, ms.BIND_AT_STOPOVER_MIN_WAIT])
+def test_a_short_wait_skips_the_bind_so_an_unanswered_one_cannot_block_the_burn(db, stream, wait):
+    assert _fly_the_wait(db, stream, wait) == [("onward", 200)]
+
+
+@pytest.mark.parametrize("wait", [ms.BIND_AT_STOPOVER_MIN_WAIT + 1, 40])
+def test_a_bind_that_is_never_answered_still_lets_the_burn_go_at_the_window(db, stream, wait):
+    assert _fly_the_wait(db, stream, wait) == [("bind-craft", 200), ("onward", 200)]
+    assert ms.load(db, "m1").state == "AT_STOPOVER" and ms.load(db, "m1").data["craft_bind"] == "timeout"
+
+
+# ---------------------------------------------------------------- departure windows (#54: one tick late is fatal)
+
+WINDOWS = [{"depart_tick": 2971, "tof_hours": 205.42}, {"depart_tick": 3124, "tof_hours": 194.92}]
+
+
+def windowed(**data):
+    return mission("AT_STOPOVER", destination_node="sso_polar", approved=["onward"],
+                   onward={**ONWARD, "windows": WINDOWS}, **data)
+
+
+def test_the_burn_uses_the_flight_time_of_the_window_it_departs_in():
+    assert next_step(windowed(), snap(2970)).actions[0]["tof_hours"] == 205.42
+    assert next_step(windowed(), snap(3123)).actions[0]["tof_hours"] == 194.92
+
+
+@pytest.mark.parametrize("tick", [2969, 2971, 2972, 3000, 3122, 3124])
+def test_the_burn_is_sent_only_on_a_window_tick(tick):
+    assert next_step(windowed(), snap(tick)) is None
+
+
+def test_the_lead_before_a_window_can_be_set():
+    m = mission("AT_STOPOVER", destination_node="sso_polar", approved=["onward"],
+                onward={**ONWARD, "windows": WINDOWS, "lead_ticks": 2})
+    assert next_step(m, snap(2969)).name == "onward" and next_step(m, snap(2970)) is None
+
+
+def test_a_mission_past_its_last_window_is_held_with_an_alert_and_no_burn(db, stream):
+    ms.save(db, windowed(stopover_tick=3120))
+    ground = Ground(db, stream, dispatcher.load_spec())
+    ground.tick(3124, assemblies=[asm("sso_polar")])
+    held = ms.load(db, "m1")
+    assert held.state == "HOLD" and "window was missed" in held.data["hold_reason"]
+    assert sent(db, "SELECT step FROM actions_sent") == []
+    assert any("stopover sso_polar" in r[0] for r in db.execute("SELECT message FROM decisions WHERE kind = 'alert'"))
+
+
+def test_a_burn_in_flight_on_the_last_window_is_not_mistaken_for_a_missed_window(db, stream):
+    ms.save(db, windowed(stopover_tick=3120))
+    ground = Ground(db, stream, dispatcher.load_spec())
+    ground.tick(3123, assemblies=[asm("sso_polar")])
+    ground.tick(3124, assemblies=[asm("sso_polar")])  # no receipt yet, and no window left
+    assert sent(db, "SELECT step, http_status FROM actions_sent") == [("onward", 200)]
+    assert ms.load(db, "m1").state == "AT_STOPOVER"
+
+
+def test_new_windows_can_be_set_on_a_held_mission_and_resumed(db):
+    ms.save(db, ms._hold(windowed(), "the onward window was missed"))
+    ms.set_windows(db, "m1", [{"depart_tick": 3277, "tof_hours": 201.0}])
+    back = ms.resume(db, "m1")
+    assert back.state == "AT_STOPOVER" and "onward" not in back.data["approved"]
+    ms.approve(db, "m1", "onward")
+    assert next_step(ms.load(db, "m1"), snap(3276)).actions[0]["tof_hours"] == 201.0
+
+
+def test_windows_need_a_tick_and_a_flight_time(db):
+    ms.save(db, windowed())
+    with pytest.raises(ValueError):
+        ms.set_windows(db, "m1", [{"depart_tick": 3277}])
+
+
+def test_a_craft_already_carrying_the_onward_id_is_seen_arriving_and_waiting_at_the_stopover():
+    # issue #100.2: whether the server renames the craft before or after the burn is not known
+    onward = {**ONWARD, "assembly_id": "asm-2"}
+    renamed = {"assembly_id": "asm-2", "node_id": "sso_polar", "in_transit": False}
+    m = on_telemetry(mission("IN_TRANSIT", destination_node="sso_polar", onward=onward, launched_tick=100),
+                     snap(100 + ms.MISSING_ASSEMBLY_TICKS + 10, assemblies=[renamed]))
+    assert m.state == "AT_STOPOVER"
+    assert on_telemetry(m, snap(m.data["stopover_tick"] + ms.STOPOVER_MISSING_TICKS + 5,
+                                assemblies=[renamed])).state == "AT_STOPOVER"

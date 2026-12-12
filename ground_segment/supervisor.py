@@ -1,6 +1,9 @@
-"""Runs every ground-segment service in one process and serves GET /status for judges.
+"""Runs every ground-segment service in one process and serves the status page for judges.
 
   .venv/bin/python -m ground_segment.supervisor
+
+  GET /  (or /dashboard)   the page for people: NEV, cash, health and the decision log, refreshed every 5 s
+  GET /status (or /health) the same facts as JSON, for scripts and the container healthcheck
 
 Services are started if their module exists and has an async `run()` / `run_ingestor()`:
   ingestor   (ground_segment/ingestor.py)    -- always
@@ -9,6 +12,7 @@ Services are started if their module exists and has an async `run()` / `run_inge
 A crashed service is restarted after a short backoff; the others keep running.
 """
 import asyncio
+import html
 import importlib
 import json
 import os
@@ -30,8 +34,14 @@ STOP_GRACE_S = 8.0  # wait this long for services to finish after SIGTERM; Docke
 # Latest GET /v1/company/whoami ($0, checked live: cash did not move). The only place NEV is published;
 # the free stream's telemetry_pulse has cash and revenue but no NEV.
 WHOAMI: dict = {"fetched_at": None, "error": None, "data": {}}
-WHOAMI_KEYS = ("tick", "net_economic_value", "physical_off_earth_assets_value", "cash_usd",
+WHOAMI_KEYS = ("name", "tick", "net_economic_value", "physical_off_earth_assets_value", "cash_usd",
                "orbital_compute_revenue_usd", "beamed_power_revenue_usd")
+# What a reader looks for first comes first in the /status JSON.
+STATUS_FRONT = ("healthy", "last_tick", "cash", "nev", "cash_trend", "credit_debt",
+                "orbital_compute_revenue_usd", "beamed_power_revenue_usd")
+DECISION_ROWS = 40   # decision-log rows on the page
+SNAPSHOT_TTL_S = 1.0  # the page is public: however many browsers poll, the DB is read at most once a second
+STALE_STREAM_S = 30   # no packet for this long (a tick is 2.5 s) means the recorder is not healthy
 
 
 def db_path() -> str:
@@ -59,8 +69,9 @@ def status() -> dict:
         pulse = conn.execute("SELECT payload_json FROM stream_packets WHERE kind='telemetry_pulse' "
                              "ORDER BY stream_epoch DESC, seq DESC LIMIT 1").fetchone()
         gaps = conn.execute("SELECT COUNT(*) FROM stream_gaps").fetchone()[0]
-        out["recent_decisions"] = [dict(zip(("tick", "actor", "kind", "message"), d)) for d in conn.execute(
-            "SELECT tick, actor, kind, message FROM decisions ORDER BY id DESC LIMIT 10").fetchall()]
+        out["recent_decisions"] = [dict(zip(("tick", "actor", "kind", "message", "created_at"), d))
+                                   for d in conn.execute("SELECT tick, actor, kind, message, created_at "
+                                                         "FROM decisions ORDER BY id DESC LIMIT 10").fetchall()]
         out["directives_by_status"] = dict(conn.execute(
             "SELECT status, COUNT(*) FROM directives GROUP BY status").fetchall())
         out["receipts_failed"] = conn.execute("SELECT COUNT(*) FROM action_receipts WHERE ok = 0").fetchone()[0]
@@ -71,6 +82,12 @@ def status() -> dict:
             out["cash_trend"] = cash_trend(conn.execute(
                 "SELECT tick, json_extract(payload_json, '$.cash') FROM stream_packets WHERE kind='telemetry_pulse' "
                 "AND stream_epoch = ? ORDER BY seq DESC LIMIT ?", (row[0], TREND_PULSES)).fetchall())
+        from ground_segment import observer
+        out["observer"] = observer.summary(conn)
+        out["recent_stand_runs"] = [dict(zip(("run_id", "tick", "program_id", "source_sha256", "payload_t", "outcome",
+                                               "diagnostic"), r)) for r in conn.execute(
+            "SELECT run_id, tick, program_id, substr(source_sha256, 1, 16), payload_t, outcome, "
+            "substr(diagnostic, 1, 200) FROM stand_runs ORDER BY recorded_at DESC, rowid DESC LIMIT 3")]
         flights = conn.execute("SELECT flight_id, phase, outcome, diagnostic FROM flight_logs "
                                "ORDER BY tick DESC LIMIT 5").fetchall()
         conn.close()
@@ -95,22 +112,266 @@ def status() -> dict:
     out["stream"] = {"connected": ING["connected"], "seconds_since_packet": age,
                      "reconnects": ING["reconnects"], "last_error": ING["last_error"]}
     out["healthy"] = (all(s["state"] == "running" for s in SERVICES.values()) and "db_error" not in out
-                      and ING["connected"] and age is not None and age < 30)
+                      and ING["connected"] and age is not None and age < STALE_STREAM_S)
+    return {**{k: out[k] for k in STATUS_FRONT if k in out}, **out}
+
+
+def decision_log(limit: int = DECISION_ROWS) -> list[dict]:
+    """Newest decisions first, for the page. Raises sqlite3.Error when the DB is missing or locked: an
+    unreadable log must not look like an empty one."""
+    conn = sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True, timeout=2)
+    try:
+        rows = conn.execute("SELECT tick, created_at, actor, kind, message FROM decisions "
+                            "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    finally:
+        conn.close()
+    return [dict(zip(("tick", "created_at", "actor", "kind", "message"), r)) for r in rows]
+
+
+_SNAPSHOT_LOCK = threading.Lock()
+_SNAPSHOT: dict = {"at": 0.0, "status": None, "decisions": [], "decisions_error": None}
+
+
+def snapshot() -> tuple[dict, list[dict], str | None]:
+    """(status, decision log, decision-log error), read from the DB at most once per SNAPSHOT_TTL_S.
+    When the log cannot be read, the last good copy is kept and the error is returned with it."""
+    with _SNAPSHOT_LOCK:
+        if _SNAPSHOT["status"] is None or time.time() - _SNAPSHOT["at"] >= SNAPSHOT_TTL_S:
+            _SNAPSHOT.update(status=status(), at=time.time())
+            try:
+                _SNAPSHOT.update(decisions=decision_log(), decisions_error=None)
+            except Exception as exc:
+                _SNAPSHOT["decisions_error"] = repr(exc)[:200]
+        return _SNAPSHOT["status"], _SNAPSHOT["decisions"], _SNAPSHOT["decisions_error"]
+
+
+def health_problems(st: dict) -> list[str]:
+    """Why `healthy` is false, in words. The same conditions as status()."""
+    out = [f"{name} is {s.get('state')}" for name, s in (st.get("services") or {}).items()
+           if s.get("state") != "running"]
+    if "db_error" in st:
+        out.append(f"database: {st['db_error']}")
+    stream = st.get("stream") or {}
+    age = stream.get("seconds_since_packet")
+    if not stream.get("connected"):
+        out.append("stream not connected")
+    if age is None:
+        out.append("no stream packet received yet")
+    elif age >= STALE_STREAM_S:
+        out.append(f"no stream packet for {age:.0f} s")
     return out
+
+
+def _usd(v, cents: bool = False) -> str:
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return "not known"
+    v = round(v, 2 if cents else 0)  # round first: -0.004 is $0.00, not a negative zero
+    return ("−" if v < 0 else "") + (f"${abs(v):,.2f}" if cents else f"${abs(v):,.0f}")
+
+
+def _count(n, noun: str) -> str:
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+
+def _duration(seconds) -> str:
+    try:
+        s = int(seconds)
+    except (TypeError, ValueError):
+        return "not known"
+    return f"{s} s" if s < 120 else f"{s // 60} min" if s < 7200 else f"{s // 3600} h {s % 3600 // 60} min"
+
+
+PAGE_CSS = """
+.viz-root{--page:#f9f9f9;--surface:#ffffff;--ink:#191919;--ink2:#666666;--hair:rgba(11,11,11,.10);--grid:#e7e7e7;
+ --good:#0aac23;--warning:#fbb315;--critical:#dc3c3d;color-scheme:light}
+@media (prefers-color-scheme:dark){.viz-root{--page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;
+ --hair:rgba(255,255,255,.10);--grid:#303030;color-scheme:dark}}
+body{margin:0;background:var(--page);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1180px;margin:0 auto;padding:20px 20px 40px}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:28px 0 4px}
+.sub,.note,th,dt,footer{color:var(--ink2)}.sub{margin:2px 0 0;font-size:13px}
+.st{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}
+.st i{width:17px;height:17px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;
+ font-style:normal;font-size:11px;font-weight:700;color:#fff;flex:none}
+.st.good i{background:var(--good)}.st.critical i{background:var(--critical)}
+.st.warning i{background:var(--warning);color:#0b0b0b}
+.badge{font-size:17px;font-weight:600;padding:6px 14px;border:1px solid var(--hair);border-radius:999px;
+ background:var(--surface)}
+.problems{margin:12px 0 0;padding:10px 14px 10px 32px;border:1px solid var(--critical);border-radius:10px;
+ background:var(--surface)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-top:18px}
+.tile,.card{background:var(--surface);border:1px solid var(--hair);border-radius:10px}
+.tile{padding:14px 18px}.tile.hero{grid-column:span 2}
+.label{color:var(--ink2);font-size:13px}.value{font-size:28px;font-weight:600;line-height:1.2;margin-top:4px}
+.hero .value{font-size:54px}.note{font-size:12.5px;margin-top:6px}
+.card{padding:2px 10px;overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th{font-weight:600;font-size:12.5px;text-align:left;padding:8px 10px;border-bottom:1px solid var(--grid);
+ white-space:nowrap}
+td{padding:8px 10px;border-bottom:1px solid var(--grid);vertical-align:top}
+tr:last-child td{border-bottom:0}
+td.n{font-variant-numeric:tabular-nums;white-space:nowrap}td.k{white-space:nowrap}
+td.msg{white-space:pre-wrap;overflow-wrap:anywhere}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px 20px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:8px 0}dd{margin:0;overflow-wrap:anywhere}
+footer{margin-top:28px;font-size:13px}a{color:inherit}
+.lost{position:sticky;top:0;z-index:2;padding:10px 20px;background:var(--critical);color:#fff;font-weight:600}
+@media (max-width:520px){.tile.hero{grid-column:span 1}.hero .value{font-size:40px}}
+"""
+
+# Replaces the page body in place every 5 s (the scroll position is kept), and says so when the server stops
+# answering: a page that silently stops updating would look live.
+PAGE_JS = """
+(function(){var lost=document.getElementById('lost'),last=new Date();
+function refresh(){fetch(location.pathname,{cache:'no-store'}).then(function(r){
+  if(!r.ok)throw new Error(r.status);return r.text();}).then(function(t){
+  var next=new DOMParser().parseFromString(t,'text/html').getElementById('app');
+  if(!next)throw new Error('no page');
+  document.getElementById('app').innerHTML=next.innerHTML;last=new Date();lost.hidden=true;
+ }).catch(function(){lost.textContent='Connection to the ground segment lost. Showing data from '
+  +last.toISOString().slice(11,19)+' UTC. Retrying every 5 s.';lost.hidden=false;});}
+setInterval(refresh,5000);})();
+"""
+
+_STATE_MARK = {"running": ("good", "✓", "Running"), "restarting": ("warning", "!", "Restarting"),
+               "exited": ("critical", "✕", "Exited")}
+
+
+def render_dashboard(st: dict, decisions: list[dict], decisions_error: str | None = None,
+                     now: float | None = None) -> str:
+    """The status page as HTML. Every value from the DB or the network is escaped: decision text comes from
+    Claude and can quote other teams, and the page is public."""
+    def e(v) -> str:
+        return html.escape("" if v is None else str(v), quote=True)
+
+    def mark(level: str, glyph: str, label: str) -> str:  # status is never colour alone: glyph and label too
+        return f'<span class="st {level}"><i aria-hidden="true">{glyph}</i>{e(label)}</span>'
+
+    def tile(label: str, value: str, note: str = "", hero: bool = False) -> str:
+        return (f'<div class="tile{" hero" if hero else ""}"><div class="label">{e(label)}</div>'
+                f'<div class="value">{e(value)}</div><div class="note">{e(note)}</div></div>')
+
+    who = st.get("whoami") or {}
+    stream = st.get("stream") or {}
+    trend = st.get("cash_trend") or {}
+    problems = health_problems(st)
+    healthy = bool(st.get("healthy"))
+    clock = time.strftime("%H:%M:%S", time.gmtime(now if now is not None else time.time()))
+
+    who_age = who.get("age_s")
+    nev_note = (f"from whoami at tick {who.get('tick')}, {who_age:.0f} s ago" if who_age is not None
+                else f"whoami not fetched yet ({who.get('error') or 'starting'})")
+    trend_note = (f"ticks {trend.get('from_tick')} to {trend.get('to_tick')}; "
+                  f"{_count(trend.get('ticks_with_charge'), 'tick')} with a charge, "
+                  f"largest {_usd(trend.get('largest_charge'), True)}"
+                  if trend else "needs two recorded pulses")
+    tiles = "".join([
+        tile("Net economic value (the score)", _usd(st.get("nev")), nev_note, hero=True),
+        tile("Cash", _usd(st.get("cash")), f"live from the stream, tick {st.get('last_tick')}"),
+        tile("Cash change per tick", _usd(trend.get("usd_per_tick"), True) if trend else "not known", trend_note),
+        tile("Debt", _usd(st.get("credit_debt")), "venture credit drawn"),
+        tile("Compute revenue to date", _usd(st.get("orbital_compute_revenue_usd")), "orbital compute sector"),
+        tile("Beamed power revenue to date", _usd(st.get("beamed_power_revenue_usd")), "beamed energy sector"),
+        tile("Off-Earth assets", _usd(who.get("physical_off_earth_assets_value")),
+             ("1 assembly" if st.get("assemblies") == 1 else f"{st.get('assemblies', 0)} assemblies")
+             + " in the last pulse"),
+    ])
+
+    rows = "".join(
+        f'<tr><td class="n">{e(d.get("tick") if d.get("tick") is not None else "")}</td>'
+        f'<td class="n">{e(str(d.get("created_at") or "")[11:19])}</td><td class="k">{e(d.get("actor"))}</td>'
+        f'<td class="k">{e(d.get("kind"))}</td><td class="msg">{e(d.get("message"))}</td></tr>' for d in decisions)
+    decisions_html = (f'<div class="card"><table><thead><tr><th>Tick</th><th>Time (UTC)</th><th>Who</th>'
+                      f'<th>Kind</th><th>Decision and reasoning</th></tr></thead><tbody>{rows}</tbody></table></div>'
+                      if decisions else "" if decisions_error else '<p class="sub">No decisions recorded yet.</p>')
+    if decisions_error:  # never show an unreadable log as an empty or a current one
+        decisions_html = (f'<p>{mark("warning", "!", "Decision log could not be read just now")}'
+                          f' <span class="note">({e(decisions_error)}). '
+                          f'{"Showing the last copy." if decisions else "Nothing to show yet."}</span></p>'
+                          + decisions_html)
+
+    services = "".join(
+        f'<tr><td>{e(name)}</td><td>{mark(*_STATE_MARK.get(s.get("state"), ("warning", "!", str(s.get("state")))))}'
+        f'</td><td class="n">{e(s.get("restarts", 0))}</td></tr>'
+        + (f'<tr><td colspan="3" class="msg note">Last error: {e(s["last_error"])}</td></tr>'
+           if s.get("last_error") else "")
+        for name, s in (st.get("services") or {}).items())
+    age = stream.get("seconds_since_packet")
+    stream_mark = (mark("good", "✓", "Connected") if stream.get("connected")
+                   else mark("critical", "✕", "Not connected"))
+    packets = ", ".join(f"{k} {v:,}" for k, v in sorted((st.get("packets_by_kind") or {}).items())) or "none yet"
+    recorder = (f'<dl><dt>Stream</dt><dd>{stream_mark}</dd>'
+                f'<dt>Last packet</dt><dd>{e(f"{age:.1f} s ago" if age is not None else "none yet")}</dd>'
+                f'<dt>Position</dt><dd>tick {e(st.get("last_tick"))}, seq {e(st.get("last_seq"))}, '
+                f'epoch {e(st.get("stream_epoch"))}</dd>'
+                f'<dt>Gaps</dt><dd>{e(st.get("stream_gaps", "not known"))} lost ranges, '
+                f'{e(stream.get("reconnects", 0))} reconnects</dd>'
+                f'<dt>Recorded</dt><dd>{e(packets)}</dd>'
+                f'<dt>Last error</dt><dd>{e(stream.get("last_error") or "none")}</dd></dl>')
+    failed = "".join(f'<tr><td class="n">{e(r.get("tick"))}</td><td class="msg">{e(r.get("summary"))}</td></tr>'
+                     for r in st.get("recent_failed_receipts") or [])
+    directives = ", ".join(f"{k} {v}" for k, v in sorted((st.get("directives_by_status") or {}).items())) or "none"
+    flights = "".join(f'<tr><td>{e(f.get("id"))}</td><td>{e(f.get("phase"))}</td><td>{e(f.get("outcome"))}</td>'
+                      f'<td class="msg">{e(f.get("diagnostic"))}</td></tr>' for f in st.get("recent_flights") or [])
+    actions = (f'<dl><dt>Receipts</dt><dd>{e(st.get("receipts_total", 0))} recorded, '
+               f'{e(st.get("receipts_failed", 0))} failed</dd><dt>Directives</dt><dd>{e(directives)}</dd>'
+               f'<dt>Launch weather</dt><dd>{e(st.get("home_weather") or "not known")}</dd></dl>'
+               + (f'<table><thead><tr><th>Tick</th><th>Failed receipt</th></tr></thead><tbody>{failed}</tbody>'
+                  f'</table>' if failed else ""))
+    flights_html = (f'<h2>Recent flights</h2><div class="card"><table><thead><tr><th>Flight</th><th>Phase</th>'
+                    f'<th>Outcome</th><th>Diagnostic</th></tr></thead><tbody>{flights}</tbody></table></div>'
+                    if flights else "")
+    problems_html = ('<ul class="problems">' + "".join(f"<li>{e(p)}</li>" for p in problems) + "</ul>"
+                     if problems else "")
+    badge = mark("good", "✓", "Healthy") if healthy else mark("critical", "✕", "Not healthy")
+    title = f"{who.get('name')} ground segment" if who.get("name") else "Ground segment"
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{e(title)}</title><noscript><meta http-equiv="refresh" content="10"></noscript>
+<style>{PAGE_CSS}</style></head>
+<body class="viz-root"><div id="lost" class="lost" role="alert" hidden></div>
+<main id="app">
+<header><div><h1>{e(title)}</h1>
+<p class="sub">Space Race, tick {e(st.get("last_tick"))}. Updated {clock} UTC, refreshes every 5 s.
+Up {e(_duration(st.get("uptime_s")))}.</p></div><div class="badge">{badge}</div></header>
+{problems_html}
+<section class="tiles">{tiles}</section>
+<h2>Decision log</h2><p class="sub">Newest first: who decided what, and why. Showing {len(decisions)}.</p>
+{decisions_html}
+<section class="cols"><div><h2>Services</h2><div class="card"><table><thead><tr><th>Service</th><th>State</th>
+<th>Restarts</th></tr></thead><tbody>{services}</tbody></table></div></div>
+<div><h2>Recorder</h2>{recorder}</div><div><h2>Actions</h2>{actions}</div></section>
+{flights_html}
+<footer>The same facts as JSON: <a href="/status">/status</a></footer>
+</main><script>{PAGE_JS}</script></body></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path.rstrip("/") in ("", "/status", "/health"):
-            body = json.dumps(status(), indent=2, default=str).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(body)
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path in ("/status", "/health"):
+            self._send(200, "application/json", json.dumps(snapshot()[0], indent=2, default=str).encode())
+        elif path in ("", "/dashboard"):
+            try:
+                body = render_dashboard(*snapshot()).encode()
+            except Exception as exc:  # a rendering bug must not take the JSON endpoint or the services down
+                self._send(500, "text/plain; charset=utf-8", f"status page error: {exc!r}; see /status".encode())
+                return
+            self._send(200, "text/html; charset=utf-8", body)
         else:
             self.send_response(404)
             self.end_headers()
+
+    def _send(self, code: int, content_type: str, body: bytes) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, *args):  # keep logs for the services
         pass
@@ -210,6 +471,8 @@ async def main() -> None:
     print(json.dumps({"event": "status_server", "port": port}), flush=True)
 
     tasks = [asyncio.create_task(poll_whoami())]  # not a service: it must not affect "healthy"
+    from ground_segment import observer
+    tasks.append(asyncio.create_task(observer.run()))  # public market and leaderboard samples; not a service either
     for mod_name, entry in SERVICE_ENTRYPOINTS:
         try:
             mod = importlib.import_module(f"ground_segment.{mod_name}")

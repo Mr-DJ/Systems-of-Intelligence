@@ -73,3 +73,40 @@ CREATE TABLE IF NOT EXISTS decisions (
     ref TEXT, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_id ON decisions (id DESC);
+
+-- Every flight-stand (HITL) run. A stand result comes back as an HTTP response, never as a stream packet,
+-- so it is not in flight_logs. Filled by `python -m ground_segment.ingestor stand-run` (ingestor.record_stand_run).
+-- source_sha256 ties the result to the exact program text that flew, whatever gnc-* id it was uploaded as.
+CREATE TABLE IF NOT EXISTS stand_runs (
+    run_id TEXT PRIMARY KEY,            -- the response's flight id when it has one, else stand-<hash of request+response>
+    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, tick INTEGER,
+    blueprint_id TEXT, program_id TEXT, source_sha256 TEXT, source_bytes INTEGER, source_path TEXT,
+    phase TEXT, spaceport_id TEXT, launch_azimuth_deg REAL, payload_t REAL,
+    outcome TEXT NOT NULL, diagnostic TEXT, achieved_apoapsis_m REAL, achieved_periapsis_m REAL,
+    propellant_remaining_t REAL, fee_charged_usd REAL,
+    request_json TEXT NOT NULL, response_json TEXT NOT NULL  -- response without the per-step telemetry lists
+);
+CREATE INDEX IF NOT EXISTS idx_stand_runs_source ON stand_runs (source_sha256);
+
+-- Public-data samples (ground_segment/observer.py). Every row comes from a free public GET with no token:
+-- what the other teams and the markets are doing, recorded on a timer so trends are measured, not guessed.
+CREATE TABLE IF NOT EXISTS market_samples (
+    tick INTEGER NOT NULL, sector TEXT NOT NULL, supply REAL, capacity REAL, price REAL, base_price REAL,
+    sampled_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (tick, sector)
+);
+-- The public leaderboard masks most columns (cash and revenue read 0 for everyone); these are the ones it shows.
+CREATE TABLE IF NOT EXISTS leaderboard_samples (
+    tick INTEGER NOT NULL, company_id TEXT NOT NULL, name TEXT, rank INTEGER, nev REAL, off_earth_assets REAL,
+    utility_revenue REAL, contracts_completed INTEGER, rfp_wins INTEGER, booster_recoveries INTEGER,
+    PRIMARY KEY (tick, company_id)
+);
+CREATE INDEX IF NOT EXISTS idx_leaderboard_company ON leaderboard_samples (company_id, tick);
+CREATE TABLE IF NOT EXISTS shell_risk_samples (
+    tick INTEGER NOT NULL, node_id TEXT NOT NULL, collision_risk_pct REAL, orbital_debris_t REAL,
+    PRIMARY KEY (tick, node_id)
+);
+-- Listings and RFPs, stored whole and only when their content changes (sha256 of the payload without its tick).
+CREATE TABLE IF NOT EXISTS public_snapshots (
+    endpoint TEXT NOT NULL, sha256 TEXT NOT NULL, tick INTEGER, payload_json TEXT NOT NULL,
+    sampled_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (endpoint, sha256)
+);

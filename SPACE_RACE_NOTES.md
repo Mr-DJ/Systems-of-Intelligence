@@ -620,3 +620,22 @@ Dockerfile           # python:3.12-slim, /data volume, CMD python -m ground_segm
 **Azure deploy** (from the cookbook):
 - `az group create` → `az acr create` → `az acr build -t ground-segment:v1 .` → `az containerapp env create` → `az containerapp create --min-replicas 1 --max-replicas 1 --ingress external --target-port 8080 --secrets ... --env-vars ...=secretref:...`.
 - Verify with `curl https://$FQDN/status`, then `az containerapp logs show --follow`.
+
+## 14. Lessons from the live GEO attempt (2026-12-12)
+
+Verified against live receipts and telemetry.
+
+- Earth does not sell `rare_earths`/`refined_rare` ("raw planetary ores or space exports"); silicon is sold.
+- `build_assembly` works at any Earth spaceport without owning a pad. Launching from a rival's public pad is automatic but capped by the company's `max_auto_pad_fee` (default $1,800); raise it with `set_peering_policy {max_auto_relay_fee, max_auto_pad_fee}`.
+- `refuel_assembly` is capped by total tank capacity (1070.0 t for Heavy-3S). Stoichiometry by mass: methalox 78/22, hydrolox 85.7/14.3.
+- Orbital legs REQUIRE `tof_hours`; without it the server priced a wasteful default transfer and refused with "insufficient lox ... need X". Tanks and node inventory are pooled for that check.
+- `tof_hours` alone did not fix it. A second GEO burn sent WITH `tof_hours` 6.40 at the tick `python -m ground_segment.lambert leo_equatorial geo_ring` rated best (3,990 m/s) was still refused: "insufficient lox at 'leo_equatorial': need 14.83t" with 58.5 t aboard and 19.6 t payload, i.e. the server priced the leg at ~5.6 km/s. `lambert.py`'s Earth-system dv does NOT match the server and has never been validated on a real orbital leg: do not plan an orbital leg from its numbers or treat its windows as verified.
+- A refused `launch_transit` is free and its message reports the propellant shortfall. Probe the server with candidate `tof_hours` / `transfer_mode` values BEFORE launching (it needs a craft at the node, so budget for one).
+- Spent upper stages stay live and wreck from thermal runaway within ~250 ticks if nothing manages them; `scrap_assembly` them.
+- Off-Earth BOM: one `solar_power_transmitter` (0.40 t rare, 0.45 t semis) or one `compute_cluster` (0.30 / 0.75) builds on Earth; two transmitters (0.80 / 0.90) were refused with "requires Vacuum Orbital Shipyard assembly". Check designs with `market.earth_buildable`.
+- Beamed energy coupling x sunlit fraction: LEO 0.62 x ~0.66 vs GEO 1.00 x ~0.97. PowerSat-1T earned $267/tick at `leo_freeflyer` at $209/MWh. Price floor is 25% of base ($120/MWh).
+- Collision risk at `leo_freeflyer` went 13% -> 100% within ~700 ticks and killed the satellite in ~200 ticks.
+- Anything left in a 100%-collision-risk shell without a bound `step_site` program is destroyed fast. The Heavy-3S upper stage at `leo_equatorial` (76 t of debris) lost 14% health per hit, fell below the 25% transit floor within 11 ticks ("assembly health too low (<25%) for transit") and was shattered at tick 4605, 19 ticks after arrival ("KESSLER ORBITAL COLLISION: uncontrolled H3S-2 shattered"). Packed kits left at the node survived. No insurance payout appeared for the insured rocket.
+- So a LEO stopover needs the onward burn already validated and sent on the arrival tick, and a site program with `evade_conjunction` bound to the stage before launch.
+- The leaderboard hides other teams' revenue fields (they read 0); they cannot be used to infer who earns.
+- `cme_eta_ticks` is -1 when no CME is coming. Test `0 <= eta < N`, never just `eta < N` (`flight_sw/site_powersat_v3.py`).

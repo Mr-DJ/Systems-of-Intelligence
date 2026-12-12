@@ -1,6 +1,6 @@
 """HTTP client for the control loop. Retry rules from PROTOCOL_ICD §2:
 
-* free GETs (`whoami`) and `POST /v1/company/actions` WITH an idempotency key are retried on
+* free GETs (`whoami`, `listings`) and `POST /v1/company/actions` WITH an idempotency key are retried on
   429/502/503/504 and connection errors, backing off 0.35 s, 0.8 s, 1.6 s;
 * nothing else is retried, and this client has no method for test stands, register or state snapshots.
 
@@ -57,6 +57,10 @@ class Client:
 
     async def whoami(self) -> tuple[int, object]:
         return await self._send("GET", "/v1/company/whoami")
+
+    async def listings(self) -> tuple[int, object]:
+        """The public P2P service board (free GET, PROTOCOL_ICD §3)."""
+        return await self._send("GET", "/v1/p2p/listings")
 
     async def post_actions(self, key: str, actions: list[dict]) -> tuple[int, object]:
         """Queue a batch. 200 means queued, not executed: the result is the `action_receipt` packet."""
