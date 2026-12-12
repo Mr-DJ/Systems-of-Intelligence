@@ -1,0 +1,369 @@
+import asyncio
+
+import httpx
+import pytest
+
+from ground_segment import daemon, dispatcher
+from ground_segment import missions as ms
+from ground_segment.client import Client
+from ground_segment.missions import Mission, MissionPolicy, next_step, on_batch, on_telemetry
+
+
+@pytest.fixture
+def mission_spec(spec):
+    """The conftest spec plus the other kinds a mission emits (shapes copied from spacerace-docs/schema.json)."""
+    return _with_mission_kinds(spec)
+
+
+def _with_mission_kinds(base):
+    return {
+        "actions": {
+            **base["actions"],
+            "launch_transit": {"required": ["assembly_id"],
+                               "fields": {**base["actions"]["launch_transit"]["fields"], "kits": "Vec<KitId>?"}},
+            "bind_flight_software": {"required": ["assembly_id", "phase", "program_id"],
+                                     "fields": {"assembly_id": "string", "phase": "FlightPhase", "program_id": "string"}},
+            "deploy_kit": {"required": ["kit_id"], "fields": {"kit_id": "string", "label": "string?"}},
+            "bind_site_autonomy": {"required": ["assembly_id", "program_id"],
+                                   "fields": {"assembly_id": "string", "program_id": "string"}},
+        },
+        "enums": {**base["enums"], "flight_phases": ["ascent"]},
+    }
+
+
+BASE = {"assembly_id": "asm-1", "destination_node": "leo_return", "launch_azimuth_deg": 90,
+        "fuel": {"lox": 400.0, "lch4": 100.0}}
+CLEAR = {"clearance": "clear"}
+
+
+def mission(state="PLANNED", **data):
+    return Mission("m1", state, {**BASE, **data})
+
+
+def snap(tick=100, cash=5_000_000.0, weather=CLEAR, assemblies=()):
+    return {"tick": tick, "cash": cash, "home_weather": weather, "assemblies": list(assemblies)}
+
+
+def kinds(step):
+    return [a["kind"] for a in step.actions]
+
+
+# ---------------------------------------------------------------- fuel step
+
+def test_fuel_is_not_bought_until_fuel_is_approved():
+    assert next_step(mission(), snap()) is None
+    assert next_step(mission(approved=["launch"]), snap()) is None
+
+
+def test_fuel_is_not_bought_below_the_cash_floor():
+    assert next_step(mission(approved=["fuel"]), snap(cash=ms.CASH_FLOOR - 1)) is None
+    assert next_step(mission(approved=["fuel"], cash_floor=10e6), snap(cash=5e6)) is None
+
+
+def test_approved_fuel_buys_each_propellant_then_loads_the_tanks():
+    step = next_step(mission(approved=["fuel"]), snap())
+    assert step.name == "fuel"
+    assert step.actions == [
+        {"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": 400.0},
+        {"kind": "spot_trade", "node_id": "earth", "commodity": "lch4", "delta_tonnes": 100.0},
+        {"kind": "refuel_assembly", "assembly_id": "asm-1", "lox_tonnes": 400.0, "lch4_tonnes": 100.0},
+    ]
+
+
+def test_a_purchase_over_500_t_is_split_into_several_spot_trades():
+    step = next_step(mission(approved=["fuel"], fuel={"lox": 1200.0}), snap())
+    assert [a["delta_tonnes"] for a in step.actions if a["kind"] == "spot_trade"] == [500.0, 500.0, 200.0]
+    assert step.actions[-1] == {"kind": "refuel_assembly", "assembly_id": "asm-1", "lox_tonnes": 1200.0}
+
+
+def test_buy_overrides_the_purchase_but_not_the_tank_load():
+    step = next_step(mission(approved=["fuel"], buy={"lox": 50.0}), snap())
+    assert [(a["commodity"], a["delta_tonnes"]) for a in step.actions if a["kind"] == "spot_trade"] == [("lox", 50.0)]
+    assert step.actions[-1]["lox_tonnes"] == 400.0 and step.actions[-1]["lch4_tonnes"] == 100.0
+
+
+def test_a_program_id_binds_the_ascent_software_in_the_fuel_batch():
+    step = next_step(mission(approved=["fuel"], program_id="gnc-7"), snap())
+    assert step.actions[-1] == {"kind": "bind_flight_software", "assembly_id": "asm-1", "phase": "ascent",
+                                "program_id": "gnc-7"}
+
+
+# ---------------------------------------------------------------- launch step
+
+def test_launch_waits_for_launch_approval():
+    assert next_step(mission("AWAITING_WEATHER", approved=["fuel"]), snap()) is None
+
+
+@pytest.mark.parametrize("weather", [{"clearance": "caution"}, {"clearance": "scrub"}, None, {}])
+def test_launch_waits_unless_home_weather_is_clear(weather):
+    assert next_step(mission("AWAITING_WEATHER", approved=["launch"]), snap(weather=weather)) is None
+
+
+def test_launch_goes_on_clear_weather_and_never_overrides_weather():
+    step = next_step(mission("AWAITING_WEATHER", approved=["launch"]), snap())
+    assert step.name == "launch"
+    assert step.actions == [{"kind": "launch_transit", "assembly_id": "asm-1", "destination_node": "leo_return",
+                             "launch_azimuth_deg": 90.0}]
+    assert "weather_override" not in step.actions[0]
+
+
+def test_configured_kits_are_carried_on_the_launch():
+    step = next_step(mission("AWAITING_WEATHER", approved=["launch"], kits=["kit-a", "kit-b"]), snap())
+    assert step.actions[0]["kits"] == ["kit-a", "kit-b"]
+
+
+# ---------------------------------------------------------------- every emitted action matches the real schema
+
+def every_action_a_mission_can_emit():
+    full = mission(approved=["fuel", "launch"], fuel={"lox": 900.0, "lch4": 100.0, "lh2": 10.0},
+                   program_id="gnc-7", kits=["kit-a"], deploy_kit="kit-a", deploy_label="Site-1", site_program="edge-1")
+    site = {"assembly_id": "asm-9", "label": "Site-1", "node_id": "leo_return", "in_transit": False}
+    steps = [next_step(full, snap()),
+             next_step(ms.replace(full, state="AWAITING_WEATHER"), snap()),
+             next_step(ms.replace(full, state="ARRIVED"), snap()),
+             next_step(ms.replace(full, state="ARRIVED", data={**full.data, "kit_deployed": True}), snap(assemblies=[site]))]
+    return [a for s in steps for a in s.actions]
+
+
+def test_every_action_a_mission_emits_matches_the_live_schema():
+    if not dispatcher.SCHEMA_PATH.exists():
+        pytest.skip("spacerace-docs/schema.json not downloaded")
+    spec = dispatcher.load_spec()
+    actions = every_action_a_mission_can_emit()
+    assert {a["kind"] for a in actions} == {"spot_trade", "refuel_assembly", "bind_flight_software", "launch_transit",
+                                            "deploy_kit", "bind_site_autonomy"}
+    assert {a["kind"]: dispatcher.validate_action(a, spec) for a in actions} == {a["kind"]: [] for a in actions}
+
+
+# ---------------------------------------------------------------- batch outcomes, HOLD and resume
+
+@pytest.mark.parametrize("outcome", ["failed", "timeout"])
+def test_a_failed_or_unanswered_batch_holds_the_mission(outcome):
+    receipts = ({"ok": True, "summary": "Bought"}, {"ok": False, "summary": "insufficient cash"})
+    m = on_batch(mission(approved=["fuel"]), "fuel", outcome, receipts if outcome == "failed" else ())
+    assert m.state == "HOLD" and m.attempts == 1 and m.data["hold_from"] == "PLANNED"
+    assert m.data["hold_reason"] == ("fuel failed: insufficient cash" if outcome == "failed" else "fuel timeout: no receipt")
+
+
+def test_resume_returns_to_the_earlier_state_and_needs_a_fresh_approval(db):
+    ms.add(db, "m1", {**BASE, "approved": ["fuel", "launch"]})
+    ms.save(db, on_batch(ms.load(db, "m1"), "fuel", "failed"))
+    m = ms.resume(db, "m1")
+    assert m.state == "PLANNED" and m.attempts == 1 and m.data["approved"] == ["launch"]
+    assert "hold_reason" not in m.data and next_step(m, snap()) is None
+
+
+def test_resume_refuses_a_mission_that_is_not_on_hold(db):
+    ms.add(db, "m1", BASE)
+    with pytest.raises(ValueError):
+        ms.resume(db, "m1")
+
+
+def test_a_done_launch_records_the_transit_and_launch_tick():
+    m = on_batch(mission("AWAITING_WEATHER"), "launch", "done", ({"ok": True, "tick": 120, "created_id": "tr-9f2a"},))
+    assert m.state == "LAUNCHED" and m.data["transit_id"] == "tr-9f2a" and m.data["launched_tick"] == 120
+
+
+# ---------------------------------------------------------------- telemetry
+
+def asm(node="leo_return", in_transit=False, **kw):
+    return {"assembly_id": "asm-1", "node_id": node, "in_transit": in_transit, **kw}
+
+
+def test_a_fueled_mission_waits_for_weather_on_the_next_pulse():
+    assert on_telemetry(mission("FUELED"), snap()).state == "AWAITING_WEATHER"
+
+
+def test_a_launched_mission_goes_in_transit_then_arrives():
+    m = on_telemetry(mission("LAUNCHED", launched_tick=100), snap(101, assemblies=[asm(in_transit=True)]))
+    assert m.state == "IN_TRANSIT"
+    assert on_telemetry(m, snap(102, assemblies=[asm()])).state in ("ARRIVED", "DEPLOYED")
+
+
+def test_a_launched_mission_with_a_kit_can_arrive_straight_away():
+    m = on_telemetry(mission("LAUNCHED", launched_tick=100, deploy_kit="kit-a"), snap(101, assemblies=[asm()]))
+    assert m.state == "ARRIVED"
+
+
+def test_a_failed_flight_fails_the_mission():
+    m = on_telemetry(mission("LAUNCHED", launched_tick=100), snap(101, assemblies=[asm("earth_kourou")]), "rud")
+    assert m.state == "FAILED" and "rud" in m.data["failure"]
+
+
+def test_arrival_wins_over_a_bad_flight_log():
+    m = on_telemetry(mission("IN_TRANSIT", launched_tick=100, deploy_kit="kit-a"), snap(101, assemblies=[asm()]), "rud")
+    assert m.state == "ARRIVED"
+
+
+def test_an_assembly_missing_from_telemetry_too_long_holds_the_mission():
+    m = mission("LAUNCHED", launched_tick=100)
+    assert on_telemetry(m, snap(100 + ms.MISSING_ASSEMBLY_TICKS)).state == "LAUNCHED"
+    held = on_telemetry(m, snap(101 + ms.MISSING_ASSEMBLY_TICKS))
+    assert held.state == "HOLD" and held.data["hold_from"] == "LAUNCHED"
+
+
+# ---------------------------------------------------------------- arrival and deploy
+
+def test_an_arrived_mission_without_a_kit_is_deployed():
+    assert on_telemetry(mission("ARRIVED"), snap()).state == "DEPLOYED"
+
+
+def test_an_arrived_kit_is_deployed_then_site_autonomy_is_bound_to_the_assembly_seen_in_telemetry():
+    m = mission("ARRIVED", deploy_kit="kit-a", deploy_label="Site-1", site_program="edge-1")
+    assert next_step(m, snap()).actions == [{"kind": "deploy_kit", "kit_id": "kit-a", "label": "Site-1"}]
+    m = on_batch(m, "deploy", "done", ({"ok": True, "tick": 130, "created_id": "qcmd-1"},))
+    assert m.state == "ARRIVED"
+    assert next_step(m, snap()) is None  # the site is not in telemetry yet
+    site = {"assembly_id": "asm-9", "label": "Site-1", "node_id": "leo_return", "in_transit": False}
+    step = next_step(m, snap(assemblies=[site]))
+    assert step.actions == [{"kind": "bind_site_autonomy", "assembly_id": "asm-9", "program_id": "edge-1"}]
+    assert on_batch(m, "bind-site", "done").state == "DEPLOYED"
+
+
+def test_a_deployed_kit_without_a_site_program_ends_the_mission():
+    m = on_batch(mission("ARRIVED", deploy_kit="kit-a"), "deploy", "done")
+    assert m.state == "DEPLOYED"
+
+
+# ---------------------------------------------------------------- storage
+
+def test_adding_a_mission_twice_keeps_the_first(db):
+    ms.add(db, "m1", BASE)
+    ms.add(db, "m1", {**BASE, "assembly_id": "asm-2"})
+    assert ms.load(db, "m1").data["assembly_id"] == "asm-1"
+
+
+def test_adding_a_mission_without_required_fields_is_refused(db):
+    with pytest.raises(ValueError, match="launch_azimuth_deg"):
+        ms.add(db, "m1", {"assembly_id": "asm-1", "destination_node": "leo_return"})
+    assert ms.load(db, "m1") is None
+
+
+def test_only_paid_steps_can_be_approved(db):
+    ms.add(db, "m1", BASE)
+    with pytest.raises(ValueError):
+        ms.approve(db, "m1", "deploy")
+    assert ms.approve(db, "m1", "fuel").data["approved"] == ["fuel"]
+
+
+# ---------------------------------------------------------------- end to end through the daemon
+
+def sent(db, sql):
+    return [tuple(r) for r in db.execute(sql)]
+
+
+def client(handler=None):
+    handler = handler or (lambda req: httpx.Response(200, json={"ok": True, "queued": 1}))
+    return Client("https://example.test", "sr-secret", transport=httpx.MockTransport(handler), backoff_s=(0, 0, 0))
+
+
+class Ground:
+    """Drives the daemon the way the live loop does: a pulse, a tick pass, a send."""
+
+    def __init__(self, db, stream, spec, policy=None):
+        self.spec, self.db, self.stream, self.policy, self.posted = spec, db, stream, policy or MissionPolicy(), []
+
+    def tick(self, tick, **pulse):
+        self.stream.pulse(tick, **{"cash": 5e6, "home_weather": CLEAR, "assemblies": [], **pulse})
+        keys = daemon.tick_once(self.db, self.spec, self.policy, daemon.latest_telemetry(self.db), armed=True)
+
+        def handler(req):
+            self.posted.append(req.read())
+            return httpx.Response(200, json={"ok": True, "queued": 1})
+        asyncio.run(daemon.send_once(self.db, client(handler)))
+        return keys
+
+    def state(self):
+        return ms.load(self.db, "m1").state
+
+
+def test_a_mission_runs_from_planned_to_deployed_on_pulses_and_receipts(db, stream, mission_spec):
+    ms.add(db, "m1", {**BASE, "fuel": {"lox": 10.0}, "kits": ["kit-a"], "deploy_kit": "kit-a",
+                      "deploy_label": "Site-1", "site_program": "edge-1"})
+    g = Ground(db, stream, mission_spec)
+    assert g.tick(10) == []  # nothing approved yet
+    ms.approve(db, "m1", "fuel")
+    ms.approve(db, "m1", "launch")
+    assert g.tick(11) == ["m1:fuel:11"]
+    stream.receipt(12, summary="Bought 10 t lox")
+    stream.receipt(12, summary="Refueled")
+    assert g.tick(12) == ["m1:launch:12"]  # fuel done -> FUELED -> AWAITING_WEATHER -> clear: launch
+    assert g.state() == "AWAITING_WEATHER"
+    assert g.tick(13) == []  # the launch batch is still waiting for its receipt
+    stream.receipt(14, summary="Launched", created_id="tr-1")
+    g.tick(14, assemblies=[asm("earth_kourou", in_transit=True)])
+    m = ms.load(db, "m1")
+    assert m.state == "IN_TRANSIT" and m.data["transit_id"] == "tr-1" and m.data["launched_tick"] == 14
+    assert g.tick(16, assemblies=[asm()]) == ["m1:deploy:16"] and g.state() == "ARRIVED"
+    stream.receipt(18, summary="Deployed")
+    site = {"assembly_id": "asm-9", "label": "Site-1", "node_id": "leo_return", "in_transit": False}
+    assert g.tick(18, assemblies=[asm(), site]) == ["m1:bind-site:18"]
+    stream.receipt(19, summary="Bound")
+    g.tick(19, assemblies=[asm(), site])
+    assert g.state() == "DEPLOYED"
+    assert len(g.posted) == 4
+
+
+def test_a_restarted_daemon_does_not_buy_fuel_again(db, stream, mission_spec):
+    ms.add(db, "m1", {**BASE, "approved": ["fuel"], "fuel": {"lox": 10.0}})
+    g = Ground(db, stream, mission_spec)
+    g.tick(10)
+    stream.receipt(11)
+    stream.receipt(11)
+    g.tick(11)
+    restarted = Ground(db, stream, mission_spec, MissionPolicy())
+    for t in range(12, 20):
+        restarted.tick(t, home_weather={"clearance": "scrub"})
+    assert sent(db, "SELECT step FROM actions_sent") == [("fuel",)]
+
+
+def test_a_mission_with_an_unresolved_batch_proposes_nothing_more(db, stream, mission_spec):
+    ms.add(db, "m1", {**BASE, "approved": ["fuel"], "fuel": {"lox": 10.0}})
+    g = Ground(db, stream, mission_spec)
+    for t in range(10, 10 + dispatcher.RECEIPT_TIMEOUT_TICKS):
+        g.tick(t)
+    assert sent(db, "SELECT idempotency_key, outcome FROM actions_sent") == [("m1:fuel:10", None)]
+
+
+def test_a_batch_that_times_out_holds_the_mission_and_is_not_retried(db, stream, mission_spec):
+    ms.add(db, "m1", {**BASE, "approved": ["fuel"], "fuel": {"lox": 10.0}})
+    g = Ground(db, stream, mission_spec)
+    for t in range(10, 12 + dispatcher.RECEIPT_TIMEOUT_TICKS):
+        g.tick(t)
+    assert g.state() == "HOLD" and "timeout" in ms.load(db, "m1").data["hold_reason"]
+    assert db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 1
+
+
+def test_a_batch_the_server_refuses_holds_the_mission_and_is_not_retried(db, stream, mission_spec):
+    ms.add(db, "m1", {**BASE, "approved": ["fuel"], "fuel": {"lox": 10.0}})
+    stream.pulse(10, cash=5e6, home_weather=CLEAR, assemblies=[])
+    policy = MissionPolicy()
+    daemon.tick_once(db, mission_spec, policy, daemon.latest_telemetry(db), armed=True)
+    asyncio.run(daemon.send_once(db, client(lambda req: httpx.Response(400, json={"error": "bad"}))))
+    g = Ground(db, stream, mission_spec, policy)
+    g.tick(11)
+    g.tick(12)
+    assert g.state() == "HOLD"
+    assert db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 1
+
+
+def test_a_crash_between_reconcile_and_the_mission_update_does_not_buy_again(db, stream, mission_spec):
+    ms.add(db, "m1", {**BASE, "approved": ["fuel"], "fuel": {"lox": 10.0}})
+    Ground(db, stream, mission_spec).tick(10)
+    stream.receipt(11)
+    stream.receipt(11)
+    dispatcher.reconcile(db, 11)  # the batch is closed, then the daemon dies before on_resolved
+    g = Ground(db, stream, mission_spec, MissionPolicy())
+    g.tick(12)
+    g.tick(13, home_weather={"clearance": "scrub"})
+    assert g.state() == "AWAITING_WEATHER"
+    assert sent(db, "SELECT step FROM actions_sent") == [("fuel",)]
+
+
+def test_a_weather_scrub_delays_the_launch_until_a_clear_pulse(db, stream, mission_spec):
+    ms.add(db, "m1", {**BASE, "approved": ["launch"]})
+    ms.save(db, ms.replace(ms.load(db, "m1"), state="AWAITING_WEATHER"))
+    g = Ground(db, stream, mission_spec)
+    assert g.tick(10, home_weather={"clearance": "scrub"}) == []
+    assert g.tick(11, home_weather={"clearance": "caution"}) == []
+    assert g.tick(12, home_weather=CLEAR) == ["m1:launch:12"]

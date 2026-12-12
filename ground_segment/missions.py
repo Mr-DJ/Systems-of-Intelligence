@@ -230,6 +230,9 @@ class MissionPolicy:
         from .daemon import Intent
         intents = []
         for m in active(conn):
+            m = self._catch_up(conn, m, snapshot["tick"])
+            if m.state not in ACTIVE:
+                continue
             moved = on_telemetry(m, snapshot, self._flight_outcome(conn, m))
             if moved != m:
                 save(conn, moved, snapshot["tick"])
@@ -242,8 +245,27 @@ class MissionPolicy:
 
     def on_resolved(self, resolved: Resolved, conn: sqlite3.Connection) -> None:
         m = load(conn, resolved.mission)
-        if m is not None:
-            save(conn, on_batch(m, resolved.step, resolved.outcome, resolved.receipts))
+        if m is None or resolved.key in m.data.get("applied", []):
+            return
+        m = on_batch(m, resolved.step, resolved.outcome, resolved.receipts)
+        m = replace(m, data={**m.data, "applied": m.data.get("applied", []) + [resolved.key]})
+        save(conn, m, resolved.receipts[-1].get("tick") if resolved.receipts else None)
+
+    @staticmethod
+    def _catch_up(conn: sqlite3.Connection, m: Mission, tick: int) -> Mission:
+        """Apply batches that resolved but whose outcome never reached the mission (a crash between
+        `reconcile` and `on_resolved`). Without this a done fuel batch would be bought again and a
+        failed one retried automatically. Receipts are not kept in `actions_sent`, so they are empty here."""
+        applied = m.data.get("applied", [])
+        rows = conn.execute("SELECT idempotency_key, step, outcome FROM actions_sent "
+                            "WHERE mission = ? AND outcome IS NOT NULL ORDER BY rowid", (m.mission_id,)).fetchall()
+        for key, step, outcome in rows:
+            if key not in applied:
+                m = on_batch(m, step, outcome)
+                applied = applied + [key]
+                m = replace(m, data={**m.data, "applied": applied})
+                save(conn, m, tick)
+        return m
 
     @staticmethod
     def _flight_outcome(conn: sqlite3.Connection, m: Mission) -> str | None:
