@@ -241,17 +241,17 @@ def test_happy_path_two_kits_exact_actions(tmp_path):
         {"kind": "spot_trade", "node_id": "earth_alcantara", "commodity": "lh2", "delta_tonnes": 60.56}]
     assert ex[7] == {"kind": "refuel_assembly", "assembly_id": rocket, "lox_tonnes": 866.9, "lch4_tonnes": 143.0,
                      "lh2_tonnes": 60.06}
-    assert ex[8] == {"kind": "spot_trade", "node_id": "earth_alcantara", "commodity": "avionics", "delta_tonnes": 2.0}
+    assert ex[8] == {"kind": "spot_trade", "node_id": "earth_alcantara", "commodity": "avionics", "delta_tonnes": 4.0}
     ex = ex[:8] + ex[9:]  # the rest as before the spares, with the cargo on both transits
     assert ex[8:10] == [
         {"kind": "bind_flight_software", "assembly_id": rocket, "phase": "ascent", "program_id": "gnc-47501"},
         {"kind": "bind_site_autonomy", "assembly_id": rocket, "program_id": "edge-43311"}]
     assert ex[10] == {"kind": "launch_transit", "assembly_id": rocket, "destination_node": "leo_equatorial",
-                      "launch_azimuth_deg": 90.0, "kits": [k1, k2], "cargo": {"avionics": 2.0}}
+                      "launch_azimuth_deg": 90.0, "kits": [k1, k2], "cargo": {"avionics": 4.0}}
     assert "weather_override" not in ex[10]
     assert ex[11] == {"kind": "launch_transit", "assembly_id": rocket, "destination_node": "geo_ring",
                       "tof_hours": 7.2, "transfer_mode": "lambert", "kits": [k1, k2],
-                      "cargo": {"avionics": 2.0}}
+                      "cargo": {"avionics": 4.0}}
     s1, s2 = m["sats"]["GC5-S1"], m["sats"]["GC5-S2"]
     assert ex[12:] == [
         {"kind": "deploy_kit", "kit_id": k1, "label": "GC5-S1"}, {"kind": "deploy_kit", "kit_id": k2, "label": "GC5-S2"},
@@ -265,7 +265,7 @@ def test_happy_path_two_kits_exact_actions(tmp_path):
     assert len(fake.telemetry_ticks) == 1      # one look for labels/inventory before building
     on_disk = json.loads((tmp_path / "state.json").read_text())
     assert on_disk["missions"][0]["phase"] == "DONE" and on_disk["pending"] is None
-    assert on_disk["missions"][0]["cargo_t"] == 2.0
+    assert on_disk["missions"][0]["cargo_t"] == 4.0
 
 
 def test_every_emitted_action_validates_against_the_bundled_schema(tmp_path):
@@ -459,21 +459,21 @@ def test_spares_only_on_the_first_cargo_missions(tmp_path):
     fake = FakeServer(cash=50_000_000.0)
     r = drive(fake, cfg_for(tmp_path, max_missions=3, kits_per_mission=1, cargo_missions=2), steps=600)
     assert phases(r.state) == ["DONE"] * 3
-    assert [m["cargo_t"] for m in r.state["missions"]] == [2.0, 2.0, 0.0]
+    assert [m["cargo_t"] for m in r.state["missions"]] == [4.0, 4.0, 0.0]
     buys = [a for a in fake.executed if a["kind"] == "spot_trade" and a["commodity"] == "avionics"]
     assert len(buys) == 2
 
 
 def test_spares_skipped_when_destination_already_stocked(tmp_path):
     fake = FakeServer()
-    fake.inv["geo_ring"] = {"avionics": 5.0}
+    fake.inv["geo_ring"] = {"avionics": 9.0}
     r = drive(fake, cfg_for(tmp_path))
     assert phases(r.state) == ["DONE"] and r.state["missions"][0]["cargo_t"] == 0.0
     assert not any(":spares:" in k for k in fake.posted_keys)
 
 
 def test_spares_skipped_when_cash_is_short(tmp_path):
-    fake = FakeServer(cash=1_080_000.0)  # ~74k left after build + fuel: under reserve + 2 t x 36k
+    fake = FakeServer(cash=1_080_000.0)  # ~74k left after build + fuel: under reserve + 4 t x 36k
     r = drive(fake, cfg_for(tmp_path, mission_budget_usd=1_000_000.0))
     assert phases(r.state) == ["DONE"] and r.state["missions"][0]["cargo_t"] == 0.0
     assert not any(":spares:" in k for k in fake.posted_keys)
@@ -481,12 +481,12 @@ def test_spares_skipped_when_cash_is_short(tmp_path):
 
 def test_launch_refused_for_cargo_drops_it_and_launches(tmp_path):
     fake = FakeServer()
-    fake.launch_script = ["need:avionics:2.0", "ok"]
+    fake.launch_script = ["need:avionics:4.0", "ok"]
     r = drive(fake, cfg_for(tmp_path))
     m = r.state["missions"][0]
     assert phases(r.state) == ["DONE"] and m["cargo_t"] == 0.0
     t = _transits(fake)
-    assert t[0]["cargo"] == {"avionics": 2.0} and "cargo" not in t[1]
+    assert t[0]["cargo"] == {"avionics": 4.0} and "cargo" not in t[1]
     assert not any(":topup:" in k for k in fake.posted_keys)
 
 
@@ -571,7 +571,7 @@ def test_config_from_env():
                               "GEO_CAMPAIGN_ROCKET_BP": "bp-1", "GEO_CAMPAIGN_MAX_CREDIT_USD": "250000"})
     assert cfg.armed and cfg.kits_per_mission == 3 and cfg.fuel == {"lox": 500.0, "lch4": 100.0}
     assert cfg.rocket_bp == "bp-1" and cfg.max_credit_usd == 250_000.0
-    assert cfg.cargo_avionics_t == 2.0 and cfg.cargo_missions == 2 and cfg.cargo_avionics_min_geo_t == 4.0
+    assert cfg.cargo_avionics_t == 4.0 and cfg.cargo_missions == 3 and cfg.cargo_avionics_min_geo_t == 8.0
     c2 = gc.Config.from_env({"GEO_CAMPAIGN_CARGO_AVIONICS_T": "3.5", "GEO_CAMPAIGN_CARGO_MISSIONS": "4"})
     assert c2.cargo_avionics_t == 3.5 and c2.cargo_missions == 4
     with pytest.raises(ValueError):

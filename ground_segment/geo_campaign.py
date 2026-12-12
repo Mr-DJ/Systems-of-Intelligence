@@ -29,11 +29,11 @@ Environment (all optional):
   GEO_CAMPAIGN_MAX_PROBE_ROUNDS    6          probe rounds per kit count before one kit is left at the stopover
   GEO_CAMPAIGN_PICKUP_STRANDED     1          carry kits stranded at the stopover by earlier missions to GEO
 Repair spares (off-Earth robotic repair needs 0.78 t structural_parts + 0.15 t avionics at the node):
-  GEO_CAMPAIGN_CARGO_AVIONICS_T    2.0        avionics bought at the pad and flown to the destination as
+  GEO_CAMPAIGN_CARGO_AVIONICS_T    4.0        avionics bought at the pad and flown to the destination as
                                               launch_transit `cargo` (0 = off). Optional: a refused buy, a lack
                                               of cash or a launch/probe shortfall drops the cargo, never the launch
-  GEO_CAMPAIGN_CARGO_MISSIONS      2          missions (in this state file) that carry spares, at most
-  GEO_CAMPAIGN_CARGO_AVIONICS_MIN_GEO_T 4.0   no more spares once telemetry shows this much avionics at the
+  GEO_CAMPAIGN_CARGO_MISSIONS      3          missions (in this state file) that carry spares, at most
+  GEO_CAMPAIGN_CARGO_AVIONICS_MIN_GEO_T 8.0   no more spares once telemetry shows this much avionics at the
                                               destination (unknown inventory: only CARGO_MISSIONS applies)
 Risk gate, checked before a mission is STARTED (never mid-mission); it fails closed when market data is stale:
   GEO_CAMPAIGN_MIN_PRICE_USD       150        beamed_energy clearing price ($/MWh) below which no mission starts (0 = off)
@@ -135,9 +135,9 @@ class Config:
     satellite_program: str = "edge-45218"  # site_power_beam_v4: SEU scrub, storm shed, cold soak (#120)
     max_probe_rounds_full: int = 6
     pickup_stranded: bool = True
-    cargo_avionics_t: float = 2.0     # repair spares flown to the destination (0 = off)
-    cargo_missions: int = 2           # missions that carry spares, at most
-    cargo_avionics_min_geo_t: float = 4.0  # stop once the destination is known to hold this much avionics
+    cargo_avionics_t: float = 4.0     # repair spares flown to the destination (0 = off)
+    cargo_missions: int = 3           # missions that carry spares, at most
+    cargo_avionics_min_geo_t: float = 8.0  # stop once the destination is known to hold this much avionics
     min_price_usd: float = 0.0        # the dataclass defaults leave the gate off; from_env turns it on
     max_risk_pct: float = 100.0
     max_price_drop_pct: float = 0.0
