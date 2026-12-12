@@ -136,7 +136,7 @@ def fly(step, init=None, lat=asc.HOME_LAT, az=90.0, elev=asc.HOME_ELEV, v_rot=No
         m = (S1["dry"] + fuel) * 1000.0
 
         telem = {"phase": "booster_landing", "body_id": "earth", "t": t, "alt_m": alt, "r_m": r, "body_radius_m": R,
-                 "body_mu_m3_s2": MU, "body_g_ms2": G0, "gravity_ms2": G0, "local_g_ms2": MU / (r * r),
+                 "body_g_ms2": G0, "gravity_ms2": G0, "local_g_ms2": MU / (r * r),
                  "rot_vel_ms": v_rot, "escape_vel_ms": math.sqrt(2.0 * MU / R), "target_alt_m": 0.0,
                  "downrange_m": th * R, "pad_error_m": abs(th * R),
                  "v_radial_ms": vr, "v_tangential_ms": vt, "v_rel_tangential_ms": v_rel_t,

@@ -32,6 +32,24 @@ VM_BUILTINS = {"abs", "fabs", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan
 MATH_ATTRS = {"pi", "e", "tau"}
 KNOWN_METHODS = {"get"}  # d.get(k, default) is the only method the spec names
 
+# step(telem, mem) keys in the live server's own GET /SKILL.md section 6.2 ("Space Race v18.3", fetched at tick
+# ~2950). The v18.4 documents in spacerace-docs/ also list body_mu_m3_s2; the live server does not send it, and a
+# stand run died at T+0 on that key (issue #54). A hard read telem["k"] of a key outside this list is an error;
+# telem.get("k", default) is only a warning, because it cannot raise.
+LIVE_TELEM_KEYS = frozenset("""
+ablator_remaining_t alt_m anchor_grapple_armed anchor_required_above_ms aoa_deg apoapsis_m
+atm_pressure_pa body_g_ms2 body_id body_radius_m boulder_hazard chute_max_mass_t
+chutes_deployed closing_speed_ms cone_angle_deg convective_heat_wm2 downrange_m dyn_pressure_pa
+engine_count escape_vel_ms fairing_attached g_load gravity_ms2 heat_flux_wm2
+isp_eff_s local_g_ms2 mach mars_retro_required mass_t max_accel_ms2
+max_q_limit_pa max_rcs_accel_ms2 max_thrust_kn max_touchdown_speed_ms mean_motion_rad_s min_throttle
+nozzle_eps orbital_speed_ms pad_error_m periapsis_m phase r_m
+radiative_heat_wm2 range_m rcs_fuel_t rel_vx_ms rel_vy_ms rel_x_m
+rel_y_m rot_vel_ms single_engine_thrust_kn speed_ms stage_fuel_t stage_idx
+stopping_dist_m t target_alt_m target_orb_vel_ms terrain_slope_deg twr_local
+v_air_ms v_radial_ms v_rel_tangential_ms v_surface_ms v_tangential_ms wind_shear_ms
+""".split())
+
 
 def lint_vm_report(path: Path, entry: str) -> tuple[list[str], list[str]]:
     """Return (errors, warnings) for one onboard script."""
@@ -57,6 +75,16 @@ def lint_vm_report(path: Path, entry: str) -> tuple[list[str], list[str]]:
 
     for node in ast.walk(tree):
         line = getattr(node, "lineno", "?")
+        if entry == "step":
+            if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "telem"
+                    and isinstance(node.slice, ast.Constant) and node.slice.value not in LIVE_TELEM_KEYS):
+                errs.append(f"Line {line}: telem[{node.slice.value!r}] is not in the live server's telemetry "
+                            "(KeyError at T+0 on the stand); use telem.get(key, default) with a fallback")
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "telem" and node.args
+                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in LIVE_TELEM_KEYS):
+                warns.append(f"Line {line}: telem.get({node.args[0].value!r}) reads a key the live server does "
+                             "not send; the default is what the script will get")
         if isinstance(node, ast.Tuple):
             errs.append(f"Line {line}: tuple (comma expression) - the live VM rejects it with "
                         "'unexpected token Comma'; return a list and index it instead")
