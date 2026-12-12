@@ -123,7 +123,6 @@ def _sim_telem(module: str, **kw) -> set[str]:
     return seen[0]
 
 
-@pytest.mark.xfail(strict=True, reason=BUG + "the sim sends it, so preflight says GO for a program that dies")
 @pytest.mark.parametrize("module", ["sim_ascent", "sim_landing"])
 def test_sim_sends_only_live_telem_keys(module):
     """A sim that sends extra keys lets a program pass preflight that the server then kills at T+0."""
