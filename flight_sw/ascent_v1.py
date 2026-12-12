@@ -1,7 +1,7 @@
 import math
 
 # Ascent controller for the Starter Lifter Mk-I (starting point from the event cookbook; tune on the local sim).
-# VM notes: clamp() is a VM builtin; no `is`, no try/lambda/class.
+# VM notes: clamp() is a VM builtin; no `is`, no try/lambda/class, no tuples (live VM rejects them).
 
 
 def compute_apsides(telem):
@@ -13,18 +13,21 @@ def compute_apsides(telem):
     energy = 0.5 * (vr * vr + vt * vt) - mu / r
     h = r * vt
     disc = 1.0 + (2.0 * energy * h * h) / (mu * mu)
-    ecc = math.sqrt(disc) if disc > 0.0 else 0.0
+    ecc = sqrt(disc) if disc > 0.0 else 0.0
     if energy >= -1e-6:
-        return (1e12, r - r_body, ecc)
+        return [1000000000000.0, r - r_body, ecc]
     sma = -mu / (2.0 * energy)
-    return (sma * (1.0 + ecc) - r_body, sma * (1.0 - ecc) - r_body, ecc)
+    return [sma * (1.0 + ecc) - r_body, sma * (1.0 - ecc) - r_body, ecc]
 
 
 def step(telem, mem):
     alt = telem["alt_m"]
     q = telem["dyn_pressure_pa"]
     max_q = telem["max_q_limit_pa"]
-    apo, peri, ecc = compute_apsides(telem)
+    orb = compute_apsides(telem)
+    apo = orb[0]
+    peri = orb[1]
+    ecc = orb[2]
 
     # Explicit engine cutoff (SECO) once in a valid orbit. Server minimum: peri >= 145 km, e < 0.22.
     if peri >= 152000.0 and ecc < 0.20:
