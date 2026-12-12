@@ -1,0 +1,247 @@
+"""Local 0.5 s polar RK4 ascent sim for the Starter Lifter Mk-I, built from the event physics spec (/docs/physics).
+
+Runs a flight_sw step(telem, mem) script for $0 so it can be tuned before paying $2,000 for the test stand.
+
+  .venv/bin/python tools/sim_ascent.py flight_sw/ascent_v1.py                # one nominal flight, verbose
+  .venv/bin/python tools/sim_ascent.py flight_sw/ascent_v1.py --seeds 50     # random-variation sweep
+  options: --lat 28.57 --az 45 --elev 3 --wind 0 --payload 0
+
+Approximations (not in the public spec, so this will not match the server exactly):
+  * fairing mass and bus mass are guesses (FAIRING_T, BUS_T below)
+  * stage dry masses use the spec's dry-mass-floor formula
+  * steering is instantaneous (no attitude dynamics), which the spec also implies
+Treat results as a filter before the paid test stand, not as proof.
+"""
+import argparse
+import math
+import random
+from pathlib import Path
+
+MU = 3.986004418e14
+R = 6_371_000.0
+G0 = 9.80665
+ATM_TOP = 110_000.0
+FAIRING_T = 2.0   # guess
+BUS_T = 1.5       # guess: solar/radiator/avionics bus carried by stage 2
+MIN_SAFE_PERI = ATM_TOP + 35_000.0  # 145 km
+
+
+def stage_dry_mass(m_prop, tank_frac, f_total_kn, n_eng, eps, reusable):
+    m_eng = max(f_total_kn / 1150.0, 0.08 * n_eng)
+    m_reuse = min(4.5, 0.6 + 0.012 * m_prop) if reusable else 0.0
+    return max(0.6, m_prop * tank_frac + m_eng + 0.004 * (eps - 8) + m_reuse + 0.45)
+
+
+def isp_vac(base, eps):
+    eps_norm = max(0.0, min(1.0, math.log(eps / 8.0) / math.log(15.0)))
+    return base * (0.91 + 0.13 * eps_norm)
+
+
+STAGES = [  # Starter Lifter Mk-I
+    dict(name="S1", prop=410.0, isp_base=378.0, tank=0.048, n=9, f_eng=890.0, eps=16.0, reusable=True),
+    dict(name="S2", prop=110.0, isp_base=455.0, tank=0.075, n=2, f_eng=580.0, eps=78.0, reusable=False),
+]
+for s in STAGES:
+    s["dry"] = stage_dry_mass(s["prop"], s["tank"], s["n"] * s["f_eng"], s["n"], s["eps"], s["reusable"])
+    s["isp_vac"] = isp_vac(s["isp_base"], s["eps"])
+
+FAIRING_D, FAIRING_L, MAX_Q = 4.8, 12.5, 54_000.0
+
+
+def atmosphere(h_asl, atm_disp):
+    if h_asl >= ATM_TOP:
+        return 0.0, 0.0, 300.0
+    h_eff = (1.04 if h_asl < 12_000 else 0.90) * 8400.0
+    tau = max(0.0, min(1.0, (ATM_TOP - h_asl) / 6000.0))
+    decay = math.exp(-h_asl / h_eff) * tau * atm_disp
+    temp = max(190.0, 288.0 - 0.0055 * min(h_asl, 12_000.0))
+    return 1.225 * decay, 101_325.0 * decay, max(180.0, math.sqrt(401.8 * temp))
+
+
+def wind(h_asl, live_shear, wind_disp):
+    z = (h_asl - 11_500.0) / 4200.0
+    if live_shear != 0.0:
+        sign = -1.0 if wind_disp < -0.15 else 1.0
+        fade = max(0.0, min(1.0, (ATM_TOP - h_asl) / 35_000.0))
+        return sign * live_shear * (0.32 + 0.68 * math.exp(-0.5 * z * z)) * fade * (1.0 + 0.10 * wind_disp)
+    return wind_disp * 26.0 * math.exp(-0.5 * z * z)
+
+
+def drag_coeff(mach, fairing):
+    f = max(1.5, min(12.0, FAIRING_L / FAIRING_D)) if fairing else 2.8
+    cd = max(0.14, min(0.34, 0.34 / math.sqrt(f)))
+    cd += 0.28 * math.exp(-((mach - 1.05) / 0.32) ** 2)
+    if mach > 1.25:
+        cd += 0.13 / math.sqrt(max(0.3, mach * mach - 0.85))
+    return cd * (1.0 if fairing else 2.75)
+
+
+def apsides(r, vr, vt):
+    e_spec = 0.5 * (vr * vr + vt * vt) - MU / r
+    h = r * vt
+    ecc = math.sqrt(max(0.0, 1.0 + 2.0 * e_spec * h * h / (MU * MU)))
+    if e_spec >= 0:
+        return 1e12, r - R, ecc
+    a = -MU / (2.0 * e_spec)
+    return a * (1 + ecc) - R, a * (1 - ecc) - R, ecc
+
+
+def load_step(path):
+    ns = {"clamp": lambda x, lo, hi: max(lo, min(hi, x)), "fabs": abs, "isnan": math.isnan, "isinf": math.isinf}
+    for n in ("sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "exp", "log", "log10",
+              "floor", "ceil", "radians", "degrees", "pow"):
+        ns[n] = getattr(math, n)
+    exec(compile(Path(path).read_text(), str(path), "exec"), ns)
+    return ns["step"]
+
+
+def fly(step, lat=28.57, az=45.0, elev=3.0, live_shear=0.0, payload=0.0, seed=None, target_alt=220_000.0,
+        verbose=False, t_max=1200.0):
+    rng = random.Random(seed)
+    atm_disp = rng.uniform(0.985, 1.015) if seed is not None else 1.0
+    thrust_disp = rng.uniform(0.990, 1.010) if seed is not None else 1.0
+    wind_disp = rng.uniform(-1.0, 1.0) if seed is not None else 0.0
+
+    v_rot = 465.1 * math.cos(math.radians(lat)) * math.sin(math.radians(az))
+    r, th, vr, vt = R, 0.0, 0.0, v_rot
+    stage = 0
+    fuel = [s["prop"] for s in STAGES]
+    fairing = True
+    mem = {}
+    dt, t = 0.5, 0.0
+    peak_q = peak_g = 0.0
+    events = []
+
+    def mass_kg():
+        m = sum(STAGES[i]["dry"] + fuel[i] for i in range(stage, len(STAGES)))
+        return (m + payload + BUS_T + (FAIRING_T if fairing else 0.0)) * 1000.0
+
+    throttle_out = 0.0
+    while t < t_max:
+        alt = r - R
+        h_asl = max(0.0, alt) + elev
+        rho, p_amb, a_snd = atmosphere(h_asl, atm_disp)
+        v_air_t = vt - v_rot * (r / R) - wind(h_asl, live_shear, wind_disp)
+        v_air = math.hypot(vr, v_air_t)
+        mach = v_air / a_snd
+        q = 0.5 * rho * v_air * v_air
+        s = STAGES[stage]
+        loss = max(0.0, min(0.72, (p_amb / 101_325.0) * (0.045 + 0.0072 * s["eps"])))
+        eta = max(0.20, 1.0 - loss)
+        f_max_kn = s["n"] * s["f_eng"] * eta * thrust_disp
+        m = mass_kg()
+        apo, peri, ecc = apsides(r, vr, vt)
+
+        telem = {"phase": "ascent", "body_id": "earth", "t": t, "alt_m": alt, "r_m": r, "body_radius_m": R,
+                 "body_mu_m3_s2": MU, "body_g_ms2": G0, "local_g_ms2": MU / (r * r), "rot_vel_ms": v_rot,
+                 "target_alt_m": target_alt, "downrange_m": th * R, "v_radial_ms": vr, "v_tangential_ms": vt,
+                 "v_rel_tangential_ms": vt - v_rot * (r / R), "v_air_ms": v_air, "speed_ms": math.hypot(vr, vt),
+                 "orbital_speed_ms": math.hypot(vr, vt), "mach": mach, "dyn_pressure_pa": q,
+                 "max_q_limit_pa": MAX_Q if fairing or alt > ATM_TOP else 14_000.0, "atm_pressure_pa": p_amb,
+                 "g_load": peak_g, "mass_t": m / 1000.0, "stage_idx": stage, "stage_fuel_t": fuel[stage],
+                 "engine_count": s["n"], "single_engine_thrust_kn": s["f_eng"], "min_throttle": 0.32,
+                 "max_thrust_kn": f_max_kn, "isp_eff_s": s["isp_vac"] * eta, "nozzle_eps": s["eps"],
+                 "fairing_attached": fairing, "wind_shear_ms": live_shear}
+        cmd = step(telem, mem) or {}
+        thr = float(cmd.get("throttle", 0.0))
+        thr = 0.0 if thr < 0.01 else max(0.32, min(1.0, thr))
+        throttle_out = thr
+        pitch = math.radians(max(-90.0, min(90.0, float(cmd.get("pitch_deg", 90.0)))))
+
+        # SECO check: orbit counts only when the script commands cutoff inside the envelope
+        if thr == 0.0 and alt > 0:
+            ok = peri >= MIN_SAFE_PERI and ecc < 0.22 and apo < 4 * max(target_alt, MIN_SAFE_PERI)
+            outcome = "orbit_achieved" if ok else "seco_outside_envelope"
+            events.append(f"T+{t:.1f}s SECO apo={apo/1e3:.1f} km peri={peri/1e3:.1f} km e={ecc:.3f}")
+            return dict(outcome=outcome, t=t, apo_km=apo / 1e3, peri_km=peri / 1e3, ecc=ecc,
+                        peak_q=peak_q, peak_g=peak_g, s1_fuel_at_sep=mem.get("_s1sep"), events=events,
+                        s2_fuel_left=fuel[-1])
+
+        if cmd.get("stage_sep") and stage == 0:
+            events.append(f"T+{t:.1f}s stage sep alt={alt/1e3:.1f} km S1 fuel={fuel[0]:.1f} t v={math.hypot(vr, vt):.0f}")
+            mem["_s1sep"] = fuel[0]
+            stage = 1
+            continue
+        if cmd.get("fairing_jettison") and fairing:
+            fairing = False
+            events.append(f"T+{t:.1f}s fairing jettison alt={alt/1e3:.1f} km q={q:.0f}")
+
+        # fuel exhaustion
+        f_n = f_max_kn * 1000.0 * thr if fuel[stage] > 0 else 0.0
+        mdot = f_n / (s["isp_vac"] * eta * G0) / 1000.0  # t/s
+        if fuel[stage] <= 0 and stage == len(STAGES) - 1:
+            return dict(outcome="fuel_exhausted", t=t, apo_km=apo / 1e3, peri_km=peri / 1e3, ecc=ecc,
+                        peak_q=peak_q, peak_g=peak_g, events=events, s2_fuel_left=0.0)
+
+        # limits
+        aoa = abs(pitch - math.atan2(vr, v_air_t)) if v_air > 40 else 0.0
+        q_lim = MAX_Q if fairing or h_asl >= ATM_TOP else 14_000.0
+        if q > q_lim or (q > 5000 and q * math.sin(min(math.pi, aoa)) > 0.30 * q_lim):
+            return dict(outcome="rud_aero", t=t, alt_km=alt / 1e3, q=q, aoa_deg=math.degrees(aoa), events=events)
+        if alt < -1.0:
+            return dict(outcome="impact", t=t, events=events)
+
+        cd_a = drag_coeff(mach, fairing) * math.pi * (max(1.0, FAIRING_D) / 2) ** 2
+        f_r, f_t = f_n * math.sin(pitch), f_n * math.cos(pitch)
+
+        def deriv(rr, vvr, vvt):
+            vat = vvt - v_rot * (rr / R) - wind(max(0.0, rr - R) + elev, live_shear, wind_disp)
+            va = math.hypot(vvr, vat)
+            d = 0.5 * rho * va * va * cd_a
+            d_r = -d * vvr / va if va > 1e-6 else 0.0
+            d_t = -d * vat / va if va > 1e-6 else 0.0
+            return (vvr, vvt / rr - v_rot / R,
+                    (f_r + d_r) / m - MU / (rr * rr) + vvt * vvt / rr,
+                    (f_t + d_t) / m - vvr * vvt / rr)
+
+        k1 = deriv(r, vr, vt)
+        k2 = deriv(r + 0.5 * dt * k1[0], vr + 0.5 * dt * k1[2], vt + 0.5 * dt * k1[3])
+        k3 = deriv(r + 0.5 * dt * k2[0], vr + 0.5 * dt * k2[2], vt + 0.5 * dt * k2[3])
+        k4 = deriv(r + dt * k3[0], vr + dt * k3[2], vt + dt * k3[3])
+        r += dt / 6 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0])
+        th += dt / 6 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1])
+        vr += dt / 6 * (k1[2] + 2 * k2[2] + 2 * k3[2] + k4[2])
+        vt += dt / 6 * (k1[3] + 2 * k2[3] + 2 * k3[3] + k4[3])
+        fuel[stage] = max(0.0, fuel[stage] - mdot * dt)
+        if r < R:  # still on the pad
+            r, vr = R, max(0.0, vr)
+        g = (f_n / m) / G0
+        peak_g, peak_q = max(peak_g, g), max(peak_q, q)
+        if g > 13.0:
+            return dict(outcome="rud_g_load", t=t, events=events)
+        if verbose and int(t * 2) % 40 == 0:
+            print(f"T+{t:6.1f} st={stage} alt={alt/1e3:7.1f}km vr={vr:7.0f} vt={vt:7.0f} q={q:7.0f} "
+                  f"pitch={math.degrees(pitch):5.1f} thr={throttle_out:.2f} fuel={fuel[stage]:6.1f}t "
+                  f"apo={min(apo, 9e9)/1e3:8.0f} peri={peri/1e3:8.0f}")
+        t += dt
+    apo, peri, ecc = apsides(r, vr, vt)
+    return dict(outcome="timeout_no_seco", t=t, apo_km=apo / 1e3, peri_km=peri / 1e3, ecc=ecc, events=events)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("script")
+    ap.add_argument("--seeds", type=int, default=0)
+    ap.add_argument("--lat", type=float, default=28.57)
+    ap.add_argument("--az", type=float, default=45.0)
+    ap.add_argument("--elev", type=float, default=3.0)
+    ap.add_argument("--wind", type=float, default=0.0)
+    ap.add_argument("--payload", type=float, default=0.0)
+    a = ap.parse_args()
+    step = load_step(a.script)
+    print("Stage dry masses (t):", {s["name"]: round(s["dry"], 2) for s in STAGES},
+          "Isp vac:", {s["name"]: round(s["isp_vac"], 1) for s in STAGES})
+    if a.seeds == 0:
+        res = fly(step, a.lat, a.az, a.elev, a.wind, a.payload, None, verbose=True)
+        for e in res.pop("events", []):
+            print("  ", e)
+        print(res)
+    else:
+        outcomes = {}
+        for sd in range(a.seeds):
+            res = fly(load_step(a.script), a.lat, a.az, a.elev, a.wind, a.payload, sd)
+            outcomes.setdefault(res["outcome"], []).append(res)
+        for k, v in outcomes.items():
+            ex = v[0]
+            print(f"{k}: {len(v)}/{a.seeds}  e.g. " + ", ".join(f"{x}={ex[x]:.2f}" if isinstance(ex.get(x), float) else f"{x}={ex.get(x)}"
+                                                         for x in ("apo_km", "peri_km", "ecc", "peak_q", "s2_fuel_left") if x in ex))
