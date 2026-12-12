@@ -25,6 +25,8 @@ Mission data (JSON):
   tof_hours, transfer_mode                                    passed to launch_transit when set
   onward      {"destination_node", "tof_hours", "transfer_mode"?, "assembly_id"?, "depart_tick"?}
               second leg: `destination_node` above is then a stopover, and this transfer is sent from it.
+              craft_program (edge id, optional): bound to the craft at the stopover when the wait for
+              depart_tick is 3 ticks or more, so it keeps cool and dodges debris while it waits.
               `assembly_id`: the craft's id after staging, followed from the burn on. `depart_tick`:
               the burn is not sent before this tick. The launch then also waits for the "onward" approval, unless stopover_wait_ok is true
   deploy_kit, deploy_label, site_program                      unpack a kit at the final node, then bind autonomy
@@ -50,6 +52,7 @@ from .dispatcher import MAX_SPOT_TRADE_T, Resolved
 ROOT = Path(__file__).resolve().parent.parent
 CASH_FLOOR = 500_000.0
 MISSING_ASSEMBLY_TICKS = 40
+BIND_AT_STOPOVER_MIN_WAIT = 3  # ticks before depart_tick below which the bind is skipped, so it cannot delay the burn
 STOPOVER_MISSING_TICKS = 5  # a craft gone from telemetry at the stopover was most likely destroyed there
 PAID_STEPS = ("fuel", "launch", "onward")
 ACTIVE = ("PLANNED", "FUELED", "AWAITING_WEATHER", "LAUNCHED", "IN_TRANSIT", "AT_STOPOVER", "ARRIVED")
@@ -137,6 +140,12 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
                 launch["transfer_mode"] = d["transfer_mode"]
             return Step("launch", [launch])
     elif m.state == "AT_STOPOVER":
+        # A craft left waiting with no site program overheats and stops dodging debris (our own stream,
+        # #41). If the window is still some ticks away, bind one to the craft first. It is a free action.
+        wait = d["onward"].get("depart_tick", 0) - snapshot.get("tick", 0)
+        if d.get("craft_program") and not d.get("craft_bind") and wait >= BIND_AT_STOPOVER_MIN_WAIT:
+            return Step("bind-craft", [{"kind": "bind_site_autonomy", "assembly_id": d["assembly_id"],
+                                        "program_id": d["craft_program"]}])
         # depart_tick: the transfer window Dev 4's solver found; the server solves its own Lambert at the
         # tick the burn executes, so it is not sent early.
         if "onward" in approved and snapshot.get("tick", 0) >= d["onward"].get("depart_tick", 0):
@@ -164,6 +173,8 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
 
 def on_batch(m: Mission, step: str, outcome: str, receipts: tuple[dict, ...] = ()) -> Mission:
     """The mission after one of its batches resolved (done | failed | timeout)."""
+    if step == "bind-craft":  # never a reason to stop: the onward burn matters more than the bind
+        return replace(m, data={**m.data, "craft_bind": outcome})
     if outcome != "done":
         why = "; ".join(r.get("summary") or "" for r in receipts if not r.get("ok")) or "no receipt"
         return _hold(m, f"{step} {outcome}: {why}")

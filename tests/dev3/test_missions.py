@@ -519,3 +519,41 @@ def test_the_onward_burn_waits_for_its_departure_tick():
     assert next_step(m, snap(2786)) is None
     assert next_step(m, snap(2787)).name == "onward"
     assert "depart_tick" not in next_step(m, snap(2787)).actions[0]
+
+
+# ---------------------------------------------------------------- waiting at the stopover (#41)
+
+def waiting(**data):
+    return mission("AT_STOPOVER", destination_node="sso_polar", onward={**ONWARD, "depart_tick": 2787},
+                   approved=["onward"], craft_program="edge-1", **data)
+
+
+def test_a_craft_that_must_wait_at_the_stopover_gets_a_site_program_bound_first():
+    step = next_step(waiting(), snap(2700))
+    assert step.name == "bind-craft"
+    assert step.actions == [{"kind": "bind_site_autonomy", "assembly_id": "asm-1", "program_id": "edge-1"}]
+    assert dispatcher.validate_action(step.actions[0], dispatcher.load_spec()) == []
+
+
+def test_the_bind_is_sent_once_and_then_the_mission_waits_for_the_window():
+    m = on_batch(waiting(), "bind-craft", "done")
+    assert m.state == "AT_STOPOVER" and next_step(m, snap(2701)) is None
+    assert next_step(m, snap(2787)).name == "onward"
+
+
+def test_a_failed_bind_does_not_hold_the_mission_or_block_the_burn():
+    m = on_batch(waiting(), "bind-craft", "failed", ({"ok": False, "summary": "unknown program"},))
+    assert m.state == "AT_STOPOVER" and m.data["craft_bind"] == "failed"
+    assert next_step(m, snap(2700)) is None
+    assert next_step(m, snap(2787)).name == "onward"
+
+
+@pytest.mark.parametrize("tick", [2787 - ms.BIND_AT_STOPOVER_MIN_WAIT + 1, 2787, 2800])
+def test_the_bind_is_skipped_when_the_window_is_open_or_about_to_open(tick):
+    step = next_step(waiting(), snap(tick))
+    assert step is None or step.name == "onward"
+
+
+def test_no_bind_is_sent_without_a_craft_program():
+    m = mission("AT_STOPOVER", destination_node="sso_polar", onward={**ONWARD, "depart_tick": 2787}, approved=["onward"])
+    assert next_step(m, snap(2700)) is None
