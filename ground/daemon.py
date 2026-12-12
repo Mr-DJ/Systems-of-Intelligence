@@ -123,6 +123,8 @@ class Ground:
 
     def schedule_campaigns(self):
         active = [m for m in self.missions if m.state not in ("operate", "halt")]
+        if any(m.state == "halt" for m in self.missions[1:]):
+            return  # a halted campaign needs review before any new spend
         if active or len(self.missions) >= MAX_STATIONS or self.paused():
             return
         cash = self.cash() or 0
