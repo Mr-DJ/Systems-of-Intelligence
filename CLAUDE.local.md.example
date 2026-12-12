@@ -1,0 +1,7 @@
+# My role (copy to CLAUDE.local.md, which is gitignored, and edit)
+
+My role: Dev N (one of: Dev 1 infra & data, Dev 2 flight software, Dev 3 control loop, Dev 4 strategy & astro, Evaluator)
+My task file: tasks/<file>.md
+My name: <first name>
+
+Only edit the files this role owns (see the table in CLAUDE.md). For anything else, tell me who owns it.

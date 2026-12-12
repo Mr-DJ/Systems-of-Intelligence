@@ -14,6 +14,8 @@ Write each person's name next to their role.
 
 Each person owning their files means no merge conflicts. To change someone else's file, ask them or leave a PR comment.
 
+**Start here:** [tasks/README.md](tasks/README.md). Each role has a task file in `tasks/` with a checklist, hand-offs and a kickoff prompt to paste into Claude Code. Every Claude session reads `CLAUDE.md` (shared rules); each person also creates a gitignored `CLAUDE.local.md` from `CLAUDE.local.md.example` saying which role they are.
+
 ---
 
 ## Ground rules
