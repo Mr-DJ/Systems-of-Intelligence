@@ -156,10 +156,12 @@ def _physics_excerpt(text: str) -> str:
 
 
 # Facts the spec does not state but the organizers' own material settles (so Claude does not re-flag them).
-KNOWN_FACTS = """Settled by the organizers' cookbook skeleton `flight_sw/ascent_skeleton.py` (written for this VM):
-- tuples, `return (a, b, c)` and `a, b, c = f()` unpacking, `math.sqrt(...)`-style calls and docstrings are used there;
-- `telem["stage_idx"] == 0` is Stage 1 (zero-based), `stage_fuel_t` is the current stage's propellant;
-- `stage_sep: True` with Stage 1 fuel left is how a booster_landing reserve is kept.
+KNOWN_FACTS = """Live-server evidence (beats the cookbook): at tick 1051 ascent_v2 failed to compile on the server
+with 'unexpected token Comma' - the VM has no tuples. Our lint rejects tuples and math.<func> calls, so
+the script here uses lists and bare builtins (sqrt, asin, degrees) on purpose.
+From the organizers' cookbook skeleton (treat as likely, not proven): `telem["stage_idx"] == 0` is Stage 1,
+`stage_fuel_t` is the current stage's propellant, and `stage_sep: True` with Stage 1 fuel left keeps a
+booster_landing reserve.
 Starter Lifter Mk-I: blueprint_id `bp_starter_lifter_mk1`; S1 methalox 410 t, 9 x 890 kN, eps 16, reusable;
 S2 hydrolox 110 t, 2 x 580 kN, eps 78; fairing 4.8 m x 12.5 m. A booster_landing program is planned
 (next task), so the 28 t Stage-1 reserve is intentional."""
@@ -213,7 +215,7 @@ def claude_review(script: Path, lint_warnings, cells, issues, args) -> tuple[str
             f"Planned stand run: payload {max(args.payload):g} t, azimuth {args.az[0]:g} deg.")
     with client.beta.messages.stream(
         model=MODEL,
-        max_tokens=16000,
+        max_tokens=64000,  # Fable thinking counts here; a cut-off review loses its VERDICT line
         system=SYSTEM,
         output_config={"effort": "high"},
         betas=["server-side-fallback-2026-07-01"],
