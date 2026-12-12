@@ -1,6 +1,4 @@
 """Dev 4 local checks for astro.py lifter reach (offer to the Evaluator as evals/test_dev4_reach.py)."""
-import math
-
 import pytest
 
 from ground_segment import astro as A
@@ -12,10 +10,10 @@ def test_lifter_dv_falls_with_payload():
     assert A.lifter_dv_ms(0.0) > A.lifter_dv_ms(5.0) > A.lifter_dv_ms(13.5) > 9000
 
 
-def test_max_payload_inverts_lifter_dv():
-    for need in (9000.0, 11000.0, 12500.0):
+def test_max_payload_inverts_orbit_dv_left():
+    for need in (500.0, 1500.0, 3000.0):
         p = A.max_payload_t(need)
-        assert A.lifter_dv_ms(p) == pytest.approx(need, abs=0.5)
+        assert A.orbit_dv_left_ms(p) == pytest.approx(need, abs=1.0)
     assert A.max_payload_t(1e6) == 0.0
 
 
@@ -25,16 +23,17 @@ def test_isp_matches_telemetry_blueprint():
     assert A.isp_vac_s(s2["propellant"], s2["eps"]) == pytest.approx(463.791, abs=0.01)
 
 
-def test_equatorial_geo_is_parking_plus_hohmann():
-    r = A.dv_to_shell_ms(0.0, 90.0, 90.0, "geo_ring", losses_ms=0.0)
-    v_park = A.v_circ_ms(A.MU_KM3["earth"], 6371.0 + A.PARKING_ALT_KM)
-    xfer = A.hohmann_dv_ms(A.MU_KM3["earth"], 6371.0 + A.PARKING_ALT_KM, A.SHELL_A_KM["geo_ring"], 0.2)
-    assert r["dv_ms"] == pytest.approx(v_park - A.V_EQ_EARTH + xfer["dv_total_ms"], rel=1e-9)
+def test_equatorial_geo_is_launch_leg_plus_transfer():
+    r = A.shell_need_ms(0.0, 90.0, 90.0, "geo_ring")
+    assert r["via"] == "leo_equatorial"
+    leg = A.launch_leg(0.0, 90.0, 90.0, "leo_equatorial")
+    xfer = A.transfer_dv_ms("leo_equatorial", "geo_ring")
+    assert r["dv_need_ms"] == pytest.approx(leg["dv_need_ms"] + xfer["dv_total_ms"], rel=1e-9)
 
 
-def test_high_shells_never_use_direct_formula():
+def test_high_shells_go_through_a_launch_shell():
     for shell in ("meo_ring", "geo_ring"):
-        assert A.dv_to_shell_ms(*ANDOYA, shell)["route"].startswith("park")
+        assert A.shell_need_ms(*ANDOYA, shell)["via"] in A.LAUNCH_SHELLS
 
 
 def test_andoya_sso_at_corridor_edge_and_geo_out_of_reach():
