@@ -33,6 +33,7 @@ MAX_SPOT_TRADE_T = 500.0
 MAX_SOURCE_BYTES = 24_576
 RECEIPT_TIMEOUT_TICKS = 8
 STALE_TICKS = 8        # an unsent batch older than this is dropped, never sent
+DEDUP_RECEIPT_TICKS = 2  # receipts of an already-queued batch arrive within this many ticks
 QUARANTINE_TICKS = 16  # after a timeout, send nothing for one stream-retention window
 _KEY_PART = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _ENUM_TYPES = {"Commodity": "commodities", "FlightPhase": "flight_phases", "ModuleKind": "modules",
@@ -225,11 +226,6 @@ def _stored(response_json: str | None) -> dict:
     return stored if isinstance(stored, dict) else {}
 
 
-def _sent_tick(response_json: str | None, fallback: int) -> int:
-    tick = _stored(response_json).get("sent_tick")
-    return fallback if tick is None else int(tick)
-
-
 def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = RECEIPT_TIMEOUT_TICKS) -> list[Resolved]:
     """Close batches from their receipts. Returns the batches resolved by this call.
 
@@ -248,13 +244,28 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
         "WHERE http_status = 200 AND outcome IS NULL ORDER BY rowid"
     ).fetchall()
     for key, mission, step, tick, after_seq, n, response_json in rows:
+        stored = _stored(response_json)
+        sent_tick, sent_tick_exact = stored.get("sent_tick"), not stored.get("sent_tick_late")
+        if sent_tick is None:  # no stream tick was known at send time: count from the first tick seen since
+            sent_tick, sent_tick_exact = current_tick, False
+            response_json = json.dumps({**stored, "sent_tick": current_tick, "sent_tick_late": True})
+            with conn:
+                conn.execute("UPDATE actions_sent SET response_json = ? WHERE idempotency_key = ?", (response_json, key))
+        # Actions run at the next tick boundary, which narrows whose receipts these can be:
+        #  * a fresh batch cannot have receipts from before it was sent;
+        #  * a deduplicated answer means the server already had this key, so its receipts are due
+        #    by now; anything later belongs to someone else.
+        deduplicated = isinstance(stored.get("response"), dict) and bool(stored["response"].get("deduplicated"))
+        first_tick = sent_tick if sent_tick_exact and not deduplicated else 0
+        last_tick = sent_tick + DEDUP_RECEIPT_TICKS if deduplicated else 2**62
         receipts = [
             # A queued command's created_id is a qcmd-* id, not the thing it will create: don't pass it on.
             {"seq": r[0], "tick": r[1], "ok": bool(r[2]), "created_id": None if r[5] else r[3], "summary": r[4],
              "command_id": r[5], "queued": bool(r[5]), "execute_tick": r[6]}
             for r in conn.execute(
                 "SELECT seq, tick, ok, created_id, summary, command_id, execute_tick FROM action_receipts "
-                "WHERE stream_epoch = ? AND seq > ? ORDER BY seq LIMIT ?", (epoch, after_seq or 0, n))
+                "WHERE stream_epoch = ? AND seq > ? AND tick BETWEEN ? AND ? ORDER BY seq LIMIT ?",
+                (epoch, after_seq or 0, first_tick, last_tick, n))
         ]
         if len(receipts) == n:
             if not all(r["ok"] for r in receipts):
@@ -264,7 +275,7 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
                 if runs_at and current_tick <= max(runs_at):
                     continue  # queued for a comms pass: not executed yet
                 outcome = "done"
-        elif current_tick - _sent_tick(response_json, tick) >= timeout_ticks:
+        elif current_tick - sent_tick >= timeout_ticks:
             outcome = "timeout"
         else:
             continue

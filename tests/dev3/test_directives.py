@@ -126,9 +126,10 @@ def test_a_failed_directive_keeps_the_reason_and_is_never_resent(db, spec, strea
     assert db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 1
 
 
-def test_a_receipt_timeout_fails_the_directive(db, spec):
+def test_a_receipt_timeout_fails_the_directive(db, spec, stream):
     d = propose(db, [SELL])
     policy = daemon.DirectivePolicy(spec)
+    stream.pulse(10)
     daemon.tick_once(db, spec, policy, RICH, armed=True)
     dispatcher.mark_sent(db, dispatcher.next_to_send(db)["key"], 200, {"queued": 1})
     daemon.tick_once(db, spec, policy, {**RICH, "tick": 10 + dispatcher.RECEIPT_TIMEOUT_TICKS}, armed=True)

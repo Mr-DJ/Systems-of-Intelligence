@@ -109,6 +109,7 @@ def test_a_failed_receipt_fails_the_batch(db, spec, stream):
 
 
 def test_missing_receipts_time_out(db, spec, stream):
+    stream.pulse(10)
     d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY, REFUEL], spec))
     d.next_to_send(db)
     d.mark_sent(db, "m:fuel:10", 200, {})
@@ -241,3 +242,32 @@ def test_every_action_kind_in_the_live_schema_has_a_parseable_shape():
     for kind, shape in spec["actions"].items():
         for name, type_str in shape["fields"].items():
             assert d._type_error(None, type_str, spec["enums"]) != "crash", (kind, name)
+
+
+def test_a_deduplicated_batch_does_not_claim_a_later_receipt_from_someone_else(db, spec, stream):
+    stream.pulse(10)
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {"queued": 0, "deduplicated": True})
+    stream.receipt(10 + d.DEDUP_RECEIPT_TICKS + 1, summary="console: spot_trade lh2")
+    assert d.reconcile(db, 10 + d.DEDUP_RECEIPT_TICKS + 1) == []
+    (res,) = d.reconcile(db, 10 + d.RECEIPT_TIMEOUT_TICKS)
+    assert res.outcome == "timeout" and res.receipts == ()
+
+
+def test_a_retry_that_comes_back_deduplicated_still_gets_its_own_receipt(db, spec, stream):
+    stream.pulse(10)
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {"queued": 0, "deduplicated": True})   # first POST landed, its answer was lost
+    stream.receipt(11, summary="Bought 414 t lox")
+    assert [r.outcome for r in d.reconcile(db, 11)] == ["done"]
+
+
+def test_a_receipt_older_than_the_send_is_not_counted_when_the_ingestor_lags(db, spec, stream):
+    stream.pulse(20)
+    d.enqueue(db, d.build_batch("m", "fuel", 20, [BUY], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:20", 200, {"queued": 1})
+    stream.receipt(19, summary="someone else's, written late")
+    assert d.reconcile(db, 21) == []
