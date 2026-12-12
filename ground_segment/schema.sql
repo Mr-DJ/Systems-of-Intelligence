@@ -73,3 +73,17 @@ CREATE TABLE IF NOT EXISTS decisions (
     ref TEXT, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_id ON decisions (id DESC);
+
+-- Every flight-stand (HITL) run. A stand result comes back as an HTTP response, never as a stream packet,
+-- so it is not in flight_logs. Filled by `python -m ground_segment.ingestor stand-run` (ingestor.record_stand_run).
+-- source_sha256 ties the result to the exact program text that flew, whatever gnc-* id it was uploaded as.
+CREATE TABLE IF NOT EXISTS stand_runs (
+    run_id TEXT PRIMARY KEY,            -- the response's flight id when it has one, else stand-<hash of request+response>
+    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, tick INTEGER,
+    blueprint_id TEXT, program_id TEXT, source_sha256 TEXT, source_bytes INTEGER, source_path TEXT,
+    phase TEXT, spaceport_id TEXT, launch_azimuth_deg REAL, payload_t REAL,
+    outcome TEXT NOT NULL, diagnostic TEXT, achieved_apoapsis_m REAL, achieved_periapsis_m REAL,
+    propellant_remaining_t REAL, fee_charged_usd REAL,
+    request_json TEXT NOT NULL, response_json TEXT NOT NULL  -- response without the per-step telemetry lists
+);
+CREATE INDEX IF NOT EXISTS idx_stand_runs_source ON stand_runs (source_sha256);
