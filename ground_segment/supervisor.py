@@ -12,6 +12,7 @@ import asyncio
 import importlib
 import json
 import os
+import signal
 import sqlite3
 import threading
 import time
@@ -25,6 +26,7 @@ STARTED = time.time()
 SERVICES: dict[str, dict] = {}
 SERVICE_ENTRYPOINTS = [("ingestor", "run_ingestor"), ("daemon", "run"), ("strategist", "run")]
 TREND_PULSES = 200  # cash trend window, in telemetry pulses (one per tick)
+STOP_GRACE_S = 8.0  # wait this long for services to finish after SIGTERM; Docker kills at 10 s
 # Latest GET /v1/company/whoami ($0, checked live: cash did not move). The only place NEV is published;
 # the free stream's telemetry_pulse has cash and revenue but no NEV.
 WHOAMI: dict = {"fetched_at": None, "error": None, "data": {}}
@@ -167,9 +169,39 @@ def single_instance_lock():
     return fh
 
 
+async def run_until_stopped(tasks: list, stop: asyncio.Event, grace_s: float = STOP_GRACE_S) -> None:
+    """Runs the service tasks until `stop` is set, then cancels them and waits for them to finish, so each
+    service's `finally` runs (SQLite handles and HTTP clients are closed). Without a stop it behaves like
+    `asyncio.gather(*tasks)`: it returns when every task has ended and re-raises what a task raised."""
+    waiter = asyncio.ensure_future(stop.wait())
+    services = asyncio.gather(*tasks)
+    try:
+        await asyncio.wait({waiter, services}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        waiter.cancel()
+    if services.done():
+        services.result()
+        return
+    print(json.dumps({"event": "stopping", "reason": "stop signal"}), flush=True)
+    services.cancel()  # cancels every service task
+    _, late = await asyncio.wait(tasks, timeout=grace_s)
+    print(json.dumps({"event": "stopped", "services_still_running": len(late)}), flush=True)
+
+
+def stop_on_sigterm(stop: asyncio.Event) -> None:
+    """`docker stop` and every redeploy send SIGTERM. Python running as PID 1 in a container ignores it unless
+    a handler is installed, so the container used to be SIGKILLed after Docker's 10 s grace (exit 137)."""
+    try:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+    except (NotImplementedError, RuntimeError, ValueError):  # no signal support here: keep the old behaviour
+        pass
+
+
 async def main() -> None:
     load_env()
     _lock = single_instance_lock()  # held for the life of the process
+    stop = asyncio.Event()
+    stop_on_sigterm(stop)
     from ground_segment.ingestor import open_db
     open_db(db_path()).close()  # create every table before /status or the services read them
     port = int(os.environ.get("STATUS_PORT", "8080"))
@@ -187,7 +219,7 @@ async def main() -> None:
         if fn is not None:
             tasks.append(asyncio.create_task(keep_running(mod_name, fn)))
             print(json.dumps({"event": "service_started", "service": mod_name}), flush=True)
-    await asyncio.gather(*tasks)
+    await run_until_stopped(tasks, stop)
 
 
 if __name__ == "__main__":
