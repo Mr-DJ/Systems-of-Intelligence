@@ -1,0 +1,138 @@
+import pytest
+
+from ground_segment import dispatcher as d
+
+BUY = {"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": 414.07}
+REFUEL = {"kind": "refuel_assembly", "assembly_id": "asm-1", "lox_tonnes": 414.07}
+
+
+def test_same_mission_step_and_tick_give_the_same_key():
+    assert d.idempotency_key("orbit-1", "fuel", 813) == d.idempotency_key("orbit-1", "fuel", 813) == "orbit-1:fuel:813"
+
+
+@pytest.mark.parametrize("mission,step,tick", [("a:b", "fuel", 1), ("", "fuel", 1), ("m", "fuel", -1), ("m", "fuel", 1.5)])
+def test_key_parts_that_could_collide_or_drift_are_refused(mission, step, tick):
+    with pytest.raises(ValueError):
+        d.idempotency_key(mission, step, tick)
+
+
+def test_a_valid_batch_is_built_with_its_key(spec):
+    batch = d.build_batch("orbit-1", "fuel", 813, [BUY, REFUEL], spec)
+    assert batch.key == "orbit-1:fuel:813" and len(batch.actions) == 2
+
+
+@pytest.mark.parametrize("action,fragment", [
+    ({**BUY, "note": "x"}, "unknown field 'note'"),
+    ({"kind": "spot_trade", "node_id": "earth", "commodity": "lox"}, "missing required field 'delta_tonnes'"),
+    ({"kind": "teleport"}, "unknown action kind"),
+    ({**BUY, "delta_tonnes": "414"}, "must be a number"),
+    ({**BUY, "delta_tonnes": True}, "must be a number"),
+    ({**BUY, "commodity": "unobtainium"}, "must be one of"),
+    ({**BUY, "delta_tonnes": 500.5}, "split the order"),
+    ({"kind": "launch_transit", "assembly_id": "asm-1", "transfer_mode": "warp"}, "must be one of"),
+    ({"kind": "launch_transit", "assembly_id": "asm-1", "weather_override": "no"}, "true or false"),
+])
+def test_an_action_the_server_would_reject_is_rejected_locally(spec, action, fragment):
+    with pytest.raises(d.BatchRejected) as err:
+        d.build_batch("m", "s", 1, [BUY, action], spec)
+    assert fragment in str(err.value)
+
+
+@pytest.mark.parametrize("n", [0, 65])
+def test_batch_size_must_be_1_to_64(spec, n):
+    with pytest.raises(d.BatchRejected):
+        d.build_batch("m", "s", 1, [BUY] * n, spec)
+
+
+def test_oversized_flight_source_is_rejected():
+    spec = {"actions": {"upload_flight_software": {"required": ["name", "phase", "source"],
+                                                   "fields": {"name": "string", "phase": "FlightPhase", "source": "string"}}},
+            "enums": {"flight_phases": ["ascent"]}}
+    big = {"kind": "upload_flight_software", "name": "a", "phase": "ascent", "source": "x" * 24_577}
+    assert "larger than" in d.validate_action(big, spec)[0]
+
+
+def test_live_schema_accepts_the_first_orbit_actions():
+    if not d.SCHEMA_PATH.exists():
+        pytest.skip("spacerace-docs/schema.json not downloaded")
+    spec = d.load_spec()
+    assert len(spec["actions"]) == 48
+    actions = [BUY, {**REFUEL, "lch4_tonnes": 90.2, "lh2_tonnes": 15.73},
+               {"kind": "upload_flight_software", "name": "ascent", "phase": "ascent", "source": "def step(telem, mem):\n    return {}\n"},
+               {"kind": "bind_flight_software", "assembly_id": "asm-1", "phase": "ascent", "program_id": "ascent"},
+               {"kind": "launch_transit", "assembly_id": "asm-1", "destination_node": "leo_return", "launch_azimuth_deg": -20.0}]
+    assert d.build_batch("orbit-1", "all", 1, actions, spec).key == "orbit-1:all:1"
+    assert d.validate_action({**BUY, "idempotency_key": "x"}, spec)
+
+
+# ---------------------------------------------------------------- outbox
+
+def test_recording_the_same_batch_twice_keeps_one_row(db, spec):
+    batch = d.build_batch("orbit-1", "fuel", 813, [BUY, REFUEL], spec)
+    assert d.enqueue(db, batch) is True
+    assert d.enqueue(db, batch) is False
+    assert db.execute("SELECT COUNT(*), MAX(n_actions) FROM actions_sent").fetchone()[:] == (1, 2)
+
+
+def test_only_one_batch_is_outstanding_at_a_time(db, spec, stream):
+    stream.cursor(100)
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY, REFUEL], spec))
+    d.enqueue(db, d.build_batch("m", "launch", 11, [REFUEL], spec))
+    first = d.next_to_send(db)
+    assert first["key"] == "m:fuel:10" and first["actions"] == [BUY, REFUEL]
+    d.mark_sent(db, "m:fuel:10", 200, {"ok": True, "queued": 2})
+    assert d.next_to_send(db) is None  # waits for the first batch's receipts
+    stream.receipt(11), stream.receipt(11)
+    assert [r.outcome for r in d.reconcile(db, 11)] == ["done"]
+    assert d.next_to_send(db)["key"] == "m:launch:11"
+
+
+def test_receipts_before_the_batch_was_sent_are_not_counted(db, spec, stream):
+    stream.receipt(9, summary="someone else's action")
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {})
+    assert d.reconcile(db, 11) == []
+    stream.receipt(11, summary="Bought 414 t lox")
+    (res,) = d.reconcile(db, 11)
+    assert res.outcome == "done" and res.receipts[0]["summary"] == "Bought 414 t lox"
+
+
+def test_a_failed_receipt_fails_the_batch(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY, REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {})
+    stream.receipt(11), stream.receipt(11, ok=False, summary="insufficient lox")
+    (res,) = d.reconcile(db, 11)
+    assert res.outcome == "failed" and (res.mission, res.step) == ("m", "fuel")
+    assert d.reconcile(db, 12) == []  # resolved once
+
+
+def test_missing_receipts_time_out(db, spec, stream):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY, REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 200, {})
+    stream.receipt(11)
+    assert d.reconcile(db, 10 + d.RECEIPT_TIMEOUT_TICKS - 1) == []
+    (res,) = d.reconcile(db, 10 + d.RECEIPT_TIMEOUT_TICKS)
+    assert res.outcome == "timeout" and len(res.receipts) == 1
+
+
+def test_a_resend_after_restart_keeps_the_original_stream_position(db, spec, stream):
+    stream.cursor(100)
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.next_to_send(db)            # first attempt, then the process dies before the answer is stored
+    stream.receipt(11)            # the server ran it anyway
+    stream.cursor(150)
+    assert d.next_to_send(db)["key"] == "m:fuel:10"   # restart: same key goes out again
+    d.mark_sent(db, "m:fuel:10", 200, {"queued": 0, "deduplicated": True})
+    assert [r.outcome for r in d.reconcile(db, 12)] == ["done"]
+
+
+def test_a_refused_batch_is_failed_and_does_not_block_the_next(db, spec):
+    d.enqueue(db, d.build_batch("m", "fuel", 10, [BUY], spec))
+    d.enqueue(db, d.build_batch("m", "launch", 11, [REFUEL], spec))
+    d.next_to_send(db)
+    d.mark_sent(db, "m:fuel:10", 400, {"error": "bad request"})
+    assert db.execute("SELECT outcome FROM actions_sent WHERE idempotency_key='m:fuel:10'").fetchone()[0] == "failed"
+    assert d.next_to_send(db)["key"] == "m:launch:11"
