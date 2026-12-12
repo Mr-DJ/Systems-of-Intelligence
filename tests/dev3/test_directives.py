@@ -1,0 +1,160 @@
+import json
+
+from ground_segment import daemon, dispatcher
+
+SELL = {"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": -5.0}
+BUY = {"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": 10.0}
+REFUEL = {"kind": "refuel_assembly", "assembly_id": "asm-1", "lox_tonnes": 5.0}
+LAUNCH = {"kind": "launch_transit", "assembly_id": "asm-1", "destination_node": "leo", "launch_azimuth_deg": 90.0}
+RICH = {"tick": 10, "cash": 5_000_000.0, "home_weather": {"clearance": "clear"},
+        "assemblies": [{"assembly_id": "asm-1", "node_id": "earth_kourou"}]}
+
+
+def row(actions, **extra):
+    return {"id": 1, "created_tick": 5, "actions_json": json.dumps(actions) if not isinstance(actions, str) else actions,
+            **extra}
+
+
+def test_governor_rejects_actions_that_are_not_a_json_list(spec):
+    assert daemon.govern(row("not json"), RICH, spec).decision == "reject"
+    assert daemon.govern(row({"kind": "x"}), RICH, spec).decision == "reject"
+
+
+def test_governor_rejects_empty_oversized_or_invalid_batches(spec):
+    assert daemon.govern(row([]), RICH, spec).decision == "reject"
+    assert daemon.govern(row([SELL] * 65), RICH, spec).decision == "reject"
+    bad = daemon.govern(row([{**SELL, "surprise": 1}]), RICH, spec)
+    assert bad.decision == "reject" and "unknown field" in bad.reason
+
+
+def test_governor_rejects_a_weather_override_launch(spec):
+    verdict = daemon.govern(row([{**LAUNCH, "weather_override": True}]), RICH, spec)
+    assert verdict.decision == "reject" and "weather_override" in verdict.reason
+
+
+def test_governor_approves_free_actions_on_its_own(spec):
+    assert daemon.govern(row([SELL, REFUEL]), RICH, spec).decision == "approve"
+
+
+def test_governor_sends_anything_that_spends_money_to_a_person(spec):
+    for actions in ([BUY], [LAUNCH], [REFUEL, BUY]):
+        verdict = daemon.govern(row(actions), RICH, spec)
+        assert verdict.decision == "needs_human" and "person must approve" in verdict.reason
+
+
+def test_governor_denies_unclassified_kinds_by_default(spec):
+    spec = {**spec, "actions": {**spec["actions"], "brand_new_action": {"required": [], "fields": {}}}}
+    assert daemon.govern(row([{"kind": "brand_new_action"}]), RICH, spec).decision == "needs_human"
+
+
+def propose(db, actions, created_tick=5):
+    with db:
+        cur = db.execute("INSERT INTO directives (source, title, reasoning, actions_json, created_tick) "
+                         "VALUES ('strategist', 't', 'r', ?, ?)", (json.dumps(actions), created_tick))
+    return cur.lastrowid
+
+
+def status(db, directive_id):
+    return db.execute("SELECT status FROM directives WHERE id = ?", (directive_id,)).fetchone()[0]
+
+
+def governor_log(db):
+    return [r[0] for r in db.execute("SELECT message FROM decisions WHERE actor = 'governor' ORDER BY id")]
+
+
+def test_a_free_directive_is_approved_and_recorded_under_a_key_from_its_creation_tick(db, spec):
+    d = propose(db, [SELL], created_tick=5)
+    keys = daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), RICH, armed=True)
+    assert keys == [f"directive-{d}:run:5"]
+    assert status(db, d) == "executing"
+    assert db.execute("SELECT tick FROM actions_sent").fetchone()[0] == 10  # receipt timeout counts from now
+    assert len(governor_log(db)) == 1
+
+
+def test_a_paid_directive_waits_for_a_person_and_is_logged_only_once(db, spec):
+    d = propose(db, [BUY])
+    policy = daemon.DirectivePolicy(spec)
+    for tick in (10, 11, 12):
+        assert daemon.tick_once(db, spec, policy, {**RICH, "tick": tick}, armed=True) == []
+    assert status(db, d) == "pending"
+    assert len(governor_log(db)) == 1 and "person must approve" in governor_log(db)[0]
+
+
+def test_an_invalid_directive_is_rejected_with_its_reason(db, spec):
+    d = propose(db, [{**SELL, "surprise": 1}])
+    daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), RICH, armed=True)
+    assert status(db, d) == "rejected"
+    assert "unknown field" in db.execute("SELECT verdict FROM directives").fetchone()[0]
+    assert db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 0
+
+
+def test_a_human_approved_launch_is_held_for_cash_and_weather_then_sent(db, spec):
+    d = propose(db, [LAUNCH])
+    policy = daemon.DirectivePolicy(spec)
+    daemon.tick_once(db, spec, policy, RICH, armed=True)
+    with db:
+        db.execute("UPDATE directives SET status = 'approved' WHERE id = ?", (d,))
+    assert daemon.tick_once(db, spec, policy, {**RICH, "tick": 11, "cash": 1000.0}, armed=True) == []
+    assert daemon.tick_once(db, spec, policy, {**RICH, "tick": 12, "home_weather": {"clearance": "scrub"}},
+                            armed=True) == []
+    assert status(db, d) == "approved"
+    assert daemon.tick_once(db, spec, policy, {**RICH, "tick": 13}, armed=True) == [f"directive-{d}:run:5"]
+    assert status(db, d) == "executing"
+    assert [m.split(":")[0] for m in governor_log(db)] == ["needs a person", "held", "held", "approved by a person"]
+
+
+def run_to_receipt(db, spec, stream, ok):
+    d = propose(db, [SELL])
+    policy = daemon.DirectivePolicy(spec)
+    daemon.tick_once(db, spec, policy, RICH, armed=True)
+    dispatcher.mark_sent(db, dispatcher.next_to_send(db)["key"], 200, {"queued": 1})
+    stream.receipt(11, ok=ok, summary="sold 5 t lox" if ok else "no lox in inventory")
+    daemon.tick_once(db, spec, policy, {**RICH, "tick": 11}, armed=True)
+    return d
+
+
+def test_a_directive_is_done_when_its_receipts_are_ok(db, spec, stream):
+    d = run_to_receipt(db, spec, stream, ok=True)
+    assert db.execute("SELECT status, finished_at IS NOT NULL FROM directives WHERE id = ?", (d,)).fetchone()[:] == ("done", 1)
+
+
+def test_a_failed_directive_keeps_the_reason_and_is_never_resent(db, spec, stream):
+    d = run_to_receipt(db, spec, stream, ok=False)
+    assert db.execute("SELECT status, verdict FROM directives WHERE id = ?", (d,)).fetchone()[:] == \
+        ("failed", "failed: no lox in inventory")
+    assert daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), {**RICH, "tick": 12}, armed=True) == []
+    assert db.execute("SELECT COUNT(*) FROM actions_sent").fetchone()[0] == 1
+
+
+def test_a_receipt_timeout_fails_the_directive(db, spec):
+    d = propose(db, [SELL])
+    policy = daemon.DirectivePolicy(spec)
+    daemon.tick_once(db, spec, policy, RICH, armed=True)
+    dispatcher.mark_sent(db, dispatcher.next_to_send(db)["key"], 200, {"queued": 1})
+    daemon.tick_once(db, spec, policy, {**RICH, "tick": 10 + dispatcher.RECEIPT_TIMEOUT_TICKS}, armed=True)
+    assert status(db, d) == "failed"
+
+
+def test_after_a_restart_an_executing_directive_is_not_recorded_twice(db, spec):
+    d = propose(db, [SELL])
+    daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), RICH, armed=True)
+    assert daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), {**RICH, "tick": 30}, armed=True) == []
+    assert [k[0] for k in db.execute("SELECT idempotency_key FROM actions_sent")] == [f"directive-{d}:run:5"]
+
+
+def test_a_directive_marked_executing_but_never_recorded_is_recorded_after_a_restart(db, spec):
+    d = propose(db, [SELL])
+    daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), RICH, armed=False)  # dry run: nothing recorded
+    assert status(db, d) == "executing"
+    keys = daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), {**RICH, "tick": 30}, armed=True)
+    assert keys == [f"directive-{d}:run:5"]
+
+
+def test_the_default_policy_runs_directives_and_ignores_them_in_missions(db, spec, stream):
+    policy = daemon.Policies(daemon.MissionPolicy(), daemon.DirectivePolicy(spec))
+    d = propose(db, [SELL])
+    daemon.tick_once(db, spec, policy, RICH, armed=True)
+    dispatcher.mark_sent(db, dispatcher.next_to_send(db)["key"], 200, {"queued": 1})
+    stream.receipt(11)
+    daemon.tick_once(db, spec, policy, {**RICH, "tick": 11}, armed=True)
+    assert status(db, d) == "done"
