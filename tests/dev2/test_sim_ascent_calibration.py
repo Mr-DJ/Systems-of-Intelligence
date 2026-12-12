@@ -14,18 +14,23 @@ STAND_SCRIPT = Path(__file__).parent / "fixtures" / "stand_ascent_v1.py"
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.parametrize("payload, s2_left_t, mass_at_cutoff_t", [(0.0, 18.63, 32.83), (12.5, 7.34, 34.05)])
-def test_sim_reproduces_the_stand_runs(payload, s2_left_t, mass_at_cutoff_t):
-    """Server-measured (earth_andoya, azimuth -20, Mk-I): Stage 2 propellant left and stack mass at cutoff."""
-    res = sim_ascent.fly(sim_ascent.load_step(STAND_SCRIPT), az=-20.0, payload=payload)
+@pytest.mark.parametrize("payload, s2_left_t, mass_at_cutoff_t, peri_km, apo_km",
+                         [(0.0, 18.63, 32.83, 199.4, 205.4), (12.5, 7.34, 34.05, 195.8, 206.3)])
+def test_sim_reproduces_the_stand_runs(payload, s2_left_t, mass_at_cutoff_t, peri_km, apo_km):
+    """Server-measured (earth_andoya, azimuth -20, Mk-I): Stage 2 propellant left, stack mass at cutoff, orbit.
+    The stand script reads body_mu_m3_s2, which the server sent that morning, so it flies the documented layout."""
+    res = sim_ascent.fly(sim_ascent.load_step(STAND_SCRIPT), az=-20.0, payload=payload, telem_layout="v18.4")
     assert res["outcome"] == "orbit_achieved", res
     assert res["s2_fuel_left"] == pytest.approx(s2_left_t, abs=0.05)
     assert res["mass_t"] == pytest.approx(mass_at_cutoff_t, abs=0.05)
+    # the orbit only fits with the server's gravity, mu = g0 * R^2 (with the real Earth mu perigee is 20 km low)
+    assert res["peri_km"] == pytest.approx(peri_km, abs=6.0)
+    assert res["apo_km"] == pytest.approx(apo_km, abs=2.0)
 
 
 def test_stage_sep_with_throttle_zero_is_not_a_cutoff():
     """The stand script separates with throttle 0.0 on the same step; the server flew on."""
-    res = sim_ascent.fly(sim_ascent.load_step(STAND_SCRIPT), az=-20.0)
+    res = sim_ascent.fly(sim_ascent.load_step(STAND_SCRIPT), az=-20.0, telem_layout="v18.4")
     assert res["stage"] == 1 and res["sep_state"]["fuel_t"] < 1.0
 
 

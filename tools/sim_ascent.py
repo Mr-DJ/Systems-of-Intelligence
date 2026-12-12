@@ -19,9 +19,13 @@ import math
 import random
 from pathlib import Path
 
-MU = 3.986004418e14
 R = 6_371_000.0
 G0 = 9.80665
+# The server's gravity is g0 * (R / r)^2, i.e. mu = g0 * R^2 (0.14% below the real Earth value). Evidence: with
+# this mu the replay of Dev 1's two stand runs (issue #30) ends at 195 x 205 km and 200 x 207 km, against the
+# server's 199.4 x 205.4 km and 195.8 x 206.3 km. With the real 3.986004418e14 the perigees are 177 and 178 km.
+# The Stage 2 propellant left matches to 0.01 t either way. The live telemetry (v18.3) has no body_mu_m3_s2 at all.
+MU = G0 * R * R
 ATM_TOP = 110_000.0
 # Calibrated against Dev 1's two flight-stand runs (issue #30: earth_andoya, azimuth -20, the old no-reserve
 # ascent script on origin/ground-segment). With these masses this sim reproduces the server to 0.01 t:
@@ -141,10 +145,12 @@ def load_step(path):
 
 
 def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0, seed=None, target_alt=220_000.0,
-        verbose=False, t_max=1200.0, max_q=None, vehicle=None, stage_disp=0.0):
+        verbose=False, t_max=1200.0, max_q=None, vehicle=None, stage_disp=0.0, telem_layout="live"):
     """vehicle: a make_vehicle() dict with any number of stages; default is the Starter Lifter Mk-I.
     stage_disp (e.g. 0.03): per-seed, per-stage +/- spread on each stage's thrust and Isp, on top of the common
-    thrust dispersion; a stress case for weak upper stages. 0 (the default) leaves results unchanged."""
+    thrust dispersion; a stress case for weak upper stages. 0 (the default) leaves results unchanged.
+    telem_layout: "live" sends only keys in the live server's telemetry list (SKILL.md v18.3, no body_mu_m3_s2);
+    "v18.4" adds body_mu_m3_s2 as the downloaded documents describe and as the server sent on the morning runs."""
     veh = vehicle or dict(stages=STAGES, fairing_d=FAIRING_D, fairing_l=FAIRING_L, fairing_t=FAIRING_T, bus_t=BUS_T)
     stages = veh["stages"]
     q_lim_faired = max_q if max_q else MAX_Q
@@ -191,7 +197,7 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
         apo, peri, ecc = apsides(r, vr, vt)
 
         telem = {"phase": "ascent", "body_id": "earth", "t": t, "alt_m": alt, "r_m": r, "body_radius_m": R,
-                 "body_mu_m3_s2": MU, "body_g_ms2": G0, "local_g_ms2": MU / (r * r), "rot_vel_ms": v_rot,
+                 "body_g_ms2": G0, "gravity_ms2": G0, "local_g_ms2": MU / (r * r), "rot_vel_ms": v_rot,
                  "target_alt_m": target_alt, "downrange_m": th * R, "v_radial_ms": vr, "v_tangential_ms": vt,
                  "v_rel_tangential_ms": vt - v_rot * (r / R), "v_air_ms": v_air, "speed_ms": math.hypot(vr, vt),
                  "orbital_speed_ms": math.hypot(vr, vt), "mach": mach, "dyn_pressure_pa": q,
@@ -200,6 +206,8 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
                  "engine_count": s["n"], "single_engine_thrust_kn": s["f_eng"], "min_throttle": 0.32,
                  "max_thrust_kn": f_max_kn, "isp_eff_s": isp_now * eta, "nozzle_eps": s["eps"],
                  "fairing_attached": fairing, "wind_shear_ms": live_shear}
+        if telem_layout == "v18.4":
+            telem["body_mu_m3_s2"] = MU
         cmd = step(telem, mem) or {}
         thr = float(cmd.get("throttle", 0.0))
         thr = 0.0 if thr < 0.01 else max(0.32, min(1.0, thr))
