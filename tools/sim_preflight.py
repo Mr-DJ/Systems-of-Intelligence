@@ -1,7 +1,8 @@
-"""Pre-flight gate for an ascent script: everything that can be checked for $0 before the $2,000 flight stand.
+"""Pre-flight gate for a flight script: everything that can be checked for $0 before the $2,000 flight stand.
 
   .venv/bin/python tools/sim_preflight.py flight_sw/ascent_v2.py                 # lint + VM-sandbox sweep
   .venv/bin/python tools/sim_preflight.py flight_sw/ascent_v2.py --claude        # + Claude review (costs API credits)
+  .venv/bin/python tools/sim_preflight.py flight_sw/booster_landing_v1.py --phase booster_landing
   options: --seeds 50 --az -20 30 90 --wind 0 25 --payload 0 13.5 --out report.md
 
 Stages (any failure => NO-GO, exit code 1):
@@ -12,6 +13,9 @@ Stages (any failure => NO-GO, exit code 1):
      Every returned command is checked against the ascent output contract (FLIGHT_VM_SPEC §2.2);
      unknown command keys or pitch_deg outside [-90, 90] fail the gate.
      Gate: each matrix cell must reach >= --min-success (default 98%) orbit_achieved.
+     With --phase booster_landing the sweep is tools/sim_landing.py's matrix instead (stand default start
+     and real ascent_v2 separation states, drag x0.8 / x1.0 / x1.2); its bad_command and script_error
+     outcomes cover the output contract. Gate: every gated cell lands >= --min-success.
   3. Optional (--claude): Claude Fable 5.2 reviews the script, the spec excerpts and the sweep
      results for risks the local sim cannot see. Claude can only veto (turn GO into NO-GO);
      it never overrides a failed lint or sweep.
@@ -30,7 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools import lint_vm, sim_ascent  # noqa: E402
+from tools import lint_vm, sim_ascent, sim_landing  # noqa: E402
 
 MODEL = "claude-fable-5-2"
 ASCENT_KEYS = {"throttle", "active_engines", "pitch_deg", "stage_sep", "fairing_jettison"}
@@ -134,6 +138,32 @@ def sweep_table(cells) -> str:
     return "\n".join(lines)
 
 
+def landing_table(cells) -> str:
+    lines = ["| start, drag model | gate | landed | touchdown max (m/s) | Q max (kPa) | load max (g) | fuel left min (t) "
+             "| downrange (km) | other outcomes |", "|---|---|---|---|---|---|---|---|---|"]
+    for c in cells:
+        if "zones" in c:
+            nums = (f"{c['max_v_touchdown']:.2f} | {c['max_q'] / 1e3:.1f} | {c['max_g']:.1f} | {c['min_fuel_left_t']:.1f} | "
+                    f"{c['downrange_km'][0]:.0f}..{c['downrange_km'][1]:.0f} {'/'.join(c['zones'])}")
+        else:
+            nums = "- | - | - | - | -"
+        others = ", ".join(f"{k} {v}" for k, v in sorted(c["outcomes"].items()) if k != "landed")
+        lines.append(f"| {c['name']} | {'yes' if c['gate'] else 'info'} | {round(c['success'] * c['n'])}/{c['n']} | {nums} | "
+                     f"{others} {'; '.join(c['errors'][:2])} |")
+    return "\n".join(lines)
+
+
+LANDING_GAPS = ("Local sim gaps (booster_landing): the spec does not say whether `m_prop_s1_t` in the recovery A_ref "
+                "formula is the stage's design load (410 t -> 24.95 m^2, the gated reading) or the fuel left (about "
+                "7.8 m^2, the 'info' rows); how much Stage 1 fuel the standalone stand start has (swept 15/28/45 t; "
+                "the stand's `fuel_fraction` field can set it); or whether `load` counts drag (the sim counts thrust + "
+                "drag). Air density and mass are held fixed within each 0.5 s RK4 step; no attitude dynamics; no wind "
+                "(the spec says zero synoptic wind for booster recovery); ground is alt_m = 0; pad_error_m is "
+                "abs(downrange_m); engines can be shut down and relit freely (the spec lists no relight limit).")
+LANDING_PLAN = ("Planned stand run: ONE `phase: ascent` run from earth_andoya at azimuth -20 deg with payload 13.5 t, "
+                "`script` = ascent_v2 and `booster_script` = this script, so one $2,000 run tests ascent and recovery.")
+
+
 # ---------- stage 3: Claude review ----------
 
 def _read_doc(kind: str) -> str:
@@ -196,23 +226,18 @@ then a line `STAND_REQUEST:` with the JSON body you recommend for POST /v1/compa
 (fields from the spec only; put the script in as "<script>")."""
 
 
-def claude_review(script: Path, lint_warnings, cells, issues, args) -> tuple[str, bool]:
+def claude_review(script: Path, lint_warnings, table: str, issues, seeds: int, gaps: str, plan: str) -> tuple[str, bool]:
     import anthropic
 
     key = _load_api_key()
     if not key:
         return "Claude review skipped: no ANTHROPIC_API_KEY in env, .env or ~/.config/hackathon/anthropic.env", False
     client = anthropic.Anthropic(api_key=key)
-    gaps = ("Local sim gaps: fairing mass (2.0 t) and bus mass (1.5 t) are guesses; air density and mass are held "
-            "fixed within each 0.5 s RK4 step; no attitude dynamics; active_engines is ignored; the launch "
-            "site is earth_andoya (69.294 N, 18 m, azimuth corridor -20..95 deg); the server may send telem "
-            "keys the sim does not and vice versa.")
     user = (f"## FLIGHT_VM_SPEC\n{_read_doc('vm')}\n\n## PHYSICS_SPEC (flight engine and regimes)\n"
             f"{_physics_excerpt(_read_doc('physics'))}\n\n## Script `{script.name}`\n```python\n"
             f"{script.read_text()}\n```\n\n## Local lint warnings\n{lint_warnings or 'none'}\n\n"
-            f"## Local sweep ({args.seeds} seeds per cell)\n{sweep_table(cells)}\n\n"
-            f"## Output-contract notes from the sweep\n{issues or 'none'}\n\n{gaps}\n\n{KNOWN_FACTS}\n\n"
-            f"Planned stand run: payload {max(args.payload):g} t, azimuth {args.az[0]:g} deg.")
+            f"## Local sweep ({seeds} seeds per cell)\n{table}\n\n"
+            f"## Output-contract notes from the sweep\n{issues or 'none'}\n\n{gaps}\n\n{KNOWN_FACTS}\n\n{plan}")
     with client.beta.messages.stream(
         model=MODEL,
         max_tokens=64000,  # Fable thinking counts here; a cut-off review loses its VERDICT line
@@ -239,6 +264,7 @@ def claude_review(script: Path, lint_warnings, cells, issues, args) -> tuple[str
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("script", type=Path)
+    ap.add_argument("--phase", choices=("ascent", "booster_landing"), default="ascent")
     ap.add_argument("--seeds", type=int, default=50)
     ap.add_argument("--az", type=float, nargs="+", default=[-20.0, 30.0, 90.0])
     ap.add_argument("--wind", type=float, nargs="+", default=[0.0, 25.0])
@@ -247,6 +273,8 @@ def main() -> int:
     ap.add_argument("--claude", action="store_true", help="add a Claude Fable 5.2 review (uses API credits)")
     ap.add_argument("--out", type=Path, help="also write the report to this Markdown file")
     a = ap.parse_args()
+    if a.seeds < 1:
+        ap.error("--seeds must be at least 1")
 
     bad_az = [z for z in a.az if not sim_ascent.AZ_MIN <= z <= sim_ascent.AZ_MAX]
     if bad_az:
@@ -259,10 +287,24 @@ def main() -> int:
     go = not errors
     reasons = [f"lint: {len(errors)} error(s)"] if errors else []
 
-    if go:
+    table, issues, gaps, plan = "", {}, "", ""
+    if go and a.phase == "booster_landing":
+        cells = sim_landing.sweep(a.script, a.seeds, loader=load_vm_step)
+        table = landing_table(cells)
+        weak = [c for c in cells if c["gate"] and c["success"] < a.min_success]
+        report += [f"## 2. Sandboxed landing sweep (gate: every gated cell >= {a.min_success:.0%})", table, ""]
+        gaps, plan = LANDING_GAPS, LANDING_PLAN
+    elif go:
         cells, issues = sweep(a.script, a.az, a.wind, a.payload, a.seeds)
+        table = sweep_table(cells)
         weak = [c for c in cells if c["ok"] / c["n"] < a.min_success]
-        report += [f"## 2. Sandboxed sim sweep (gate: every cell >= {a.min_success:.0%})", sweep_table(cells), ""]
+        report += [f"## 2. Sandboxed sim sweep (gate: every cell >= {a.min_success:.0%})", table, ""]
+        gaps = ("Local sim gaps: fairing mass (2.0 t) and bus mass (1.5 t) are guesses; air density and mass are held "
+                "fixed within each 0.5 s RK4 step; no attitude dynamics; active_engines is ignored; the launch "
+                "site is earth_andoya (69.294 N, 18 m, azimuth corridor -20..95 deg); the server may send telem "
+                "keys the sim does not and vice versa.")
+        plan = f"Planned stand run: payload {max(a.payload):g} t, azimuth {a.az[0]:g} deg."
+    if go:
         if issues:
             report += ["Output-contract notes:", *(f"- {k}: {v} steps" for k, v in issues.items()), ""]
         if weak:
@@ -274,7 +316,7 @@ def main() -> int:
             reasons.append("output contract: " + "; ".join(hard))
         if go and a.claude:
             print("Asking Claude for a review (can take a few minutes)...", file=sys.stderr)
-            review, claude_go = claude_review(a.script, warnings, cells, issues, a)
+            review, claude_go = claude_review(a.script, warnings, table, issues, a.seeds, gaps, plan)
             report += ["## 3. Claude review", review, ""]
             if not claude_go:
                 go = False

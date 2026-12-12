@@ -120,6 +120,7 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
     dt, t = 0.5, 0.0
     peak_q = peak_g = 0.0
     events = []
+    sep_state = None  # Stage 1 state at stage_sep, the initial condition for tools/sim_landing.py
 
     def mass_kg():
         m = sum(STAGES[i]["dry"] + fuel[i] for i in range(stage, len(STAGES)))
@@ -165,11 +166,12 @@ def fly(step, lat=HOME_LAT, az=90.0, elev=HOME_ELEV, live_shear=0.0, payload=0.0
             events.append(f"T+{t:.1f}s SECO apo={apo/1e3:.1f} km peri={peri/1e3:.1f} km e={ecc:.3f}")
             return dict(outcome=outcome, t=t, apo_km=apo / 1e3, peri_km=peri / 1e3, ecc=ecc,
                         peak_q=peak_q, peak_g=peak_g, s1_fuel_at_sep=mem.get("_s1sep"), events=events,
-                        s2_fuel_left=fuel[-1])
+                        s2_fuel_left=fuel[-1], sep_state=sep_state)
 
         if cmd.get("stage_sep") and stage == 0:
             events.append(f"T+{t:.1f}s stage sep alt={alt/1e3:.1f} km S1 fuel={fuel[0]:.1f} t v={math.hypot(vr, vt):.0f}")
             mem["_s1sep"] = fuel[0]
+            sep_state = dict(t=t, alt_m=alt, downrange_m=th * R, v_r=vr, v_t=vt, fuel_t=fuel[0])
             stage = 1
             continue
         if cmd.get("fairing_jettison") and fairing:
