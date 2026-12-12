@@ -28,6 +28,13 @@ Environment (all optional):
   GEO_CAMPAIGN_SATELLITE_PROGRAM   edge-45218 step_site bound to every deployed satellite (site_power_beam_v4)
   GEO_CAMPAIGN_MAX_PROBE_ROUNDS    6          probe rounds per kit count before one kit is left at the stopover
   GEO_CAMPAIGN_PICKUP_STRANDED     1          carry kits stranded at the stopover by earlier missions to GEO
+Risk gate, checked before a mission is STARTED (never mid-mission); it fails closed when market data is stale:
+  GEO_CAMPAIGN_MIN_PRICE_USD       150        beamed_energy clearing price ($/MWh) below which no mission starts (0 = off)
+  GEO_CAMPAIGN_MAX_RISK_PCT        40         destination collision_risk_pct above which no mission starts (100 = off)
+  GEO_CAMPAIGN_MAX_PRICE_DROP_PCT  30         no start while the price is this far below its recent peak (0 = off)
+  GEO_CAMPAIGN_MIN_PAYBACK_RATIO   1.5        expected revenue to SCORE_TICK / mission budget must reach this (0 = off)
+  GEO_CAMPAIGN_SAT_MWH_PER_TICK    3.4        energy one satellite sells per tick at the destination (measured at GEO)
+  GEO_CAMPAIGN_SCORE_TICK          7926       tick at which the match is scored
   GEO_CAMPAIGN_CANDIDATES_JSON     the 14 [mode, tof_hours] pairs that worked on 2026-12-12
   GEO_CAMPAIGN_STATE_PATH          /data/geo_campaign_state.json
 
@@ -113,6 +120,12 @@ class Config:
     satellite_program: str = "edge-45218"  # site_power_beam_v4: SEU scrub, storm shed, cold soak (#120)
     max_probe_rounds_full: int = 6
     pickup_stranded: bool = True
+    min_price_usd: float = 0.0        # the dataclass defaults leave the gate off; from_env turns it on
+    max_risk_pct: float = 100.0
+    max_price_drop_pct: float = 0.0
+    min_payback_ratio: float = 0.0
+    sat_mwh_per_tick: float = 3.4
+    score_tick: int = 7926
     candidates: tuple = DEFAULT_CANDIDATES
     state_path: str = "/data/geo_campaign_state.json"
     loop_s: float = 1.0
@@ -154,6 +167,11 @@ class Config:
             satellite_program=get("SATELLITE_PROGRAM", cls.satellite_program),
             max_probe_rounds_full=get("MAX_PROBE_ROUNDS", cls.max_probe_rounds_full, int),
             pickup_stranded=get("PICKUP_STRANDED", "1") == "1",
+            min_price_usd=get("MIN_PRICE_USD", 150.0, float), max_risk_pct=get("MAX_RISK_PCT", 40.0, float),
+            max_price_drop_pct=get("MAX_PRICE_DROP_PCT", 30.0, float),
+            min_payback_ratio=get("MIN_PAYBACK_RATIO", 1.5, float),
+            sat_mwh_per_tick=get("SAT_MWH_PER_TICK", cls.sat_mwh_per_tick, float),
+            score_tick=get("SCORE_TICK", cls.score_tick, int),
             candidates=cands,
             state_path=get("STATE_PATH", cls.state_path),
         )
@@ -304,6 +322,44 @@ def _rocket(tel: dict, m: dict) -> dict | None:
     return next((item for ident, item in _items(tel.get("assemblies")) if ident == m["rocket_id"]), None)
 
 
+MARKET_FRESH_TICKS = 40
+MARKET_MIN_GAP_TICKS = 12
+TRANSIT_TICKS = 12  # build + launch + transfer + deploy, measured ~10 ticks
+
+
+def gate_enabled(cfg: Config) -> bool:
+    return (cfg.min_price_usd > 0 or cfg.max_risk_pct < 100 or cfg.max_price_drop_pct > 0
+            or cfg.min_payback_ratio > 0)
+
+
+def risk_gate(snap: dict, cfg: Config, tick: int) -> str | None:
+    """Why a new mission must not start now, or None. `snap["market"]`: {"tick", "price_usd", "risk_pct",
+    "peak_price_usd"}. Missing or stale data blocks: money is not spent blind."""
+    if not gate_enabled(cfg):
+        return None
+    mk = snap.get("market")
+    if not isinstance(mk, dict) or mk.get("tick") is None or tick - int(mk["tick"]) > MARKET_FRESH_TICKS:
+        return "no fresh market data"
+    price, risk = mk.get("price_usd"), mk.get("risk_pct")
+    if not isinstance(price, (int, float)) or not isinstance(risk, (int, float)):
+        return "market data incomplete"
+    if cfg.min_price_usd > 0 and price < cfg.min_price_usd:
+        return f"price {price:.0f} $/MWh below {cfg.min_price_usd:.0f}"
+    if risk > cfg.max_risk_pct:
+        return f"collision risk {risk:.1f}% at {cfg.destination} above {cfg.max_risk_pct:.0f}%"
+    peak = mk.get("peak_price_usd")
+    if cfg.max_price_drop_pct > 0 and isinstance(peak, (int, float)) and peak > 0 \
+            and price < peak * (1.0 - cfg.max_price_drop_pct / 100.0):
+        return f"price {price:.0f} is more than {cfg.max_price_drop_pct:.0f}% below its recent peak {peak:.0f}"
+    if cfg.min_payback_ratio > 0 and cfg.mission_budget_usd > 0:
+        ticks_left = cfg.score_tick - tick - TRANSIT_TICKS
+        expected = max(0, ticks_left) * cfg.kits_per_mission * cfg.sat_mwh_per_tick * price
+        if expected < cfg.min_payback_ratio * cfg.mission_budget_usd:
+            return (f"expected revenue {expected:.0f} by tick {cfg.score_tick} is under "
+                    f"{cfg.min_payback_ratio:.1f}x the budget")
+    return None
+
+
 def next_actions(state: dict, snap: dict, cfg: Config) -> tuple[dict, Decision]:
     """What to do now. Pure: returns a new state (phase changes that need no post) and a Decision.
     `snap`: {"tick", "cash_usd", optional "credit_debt", "telemetry", "telemetry_tick"}."""
@@ -354,6 +410,14 @@ def _plan_planned(s, m, snap, cfg, tick):
             amount = min(room, math.ceil(need / 1000.0) * 1000.0)
             return _post(m, "credit", [{"kind": "draw_credit", "amount": float(amount)}])
         return _idle(f"cash short: have {avail:.0f} above reserve, need {cfg.mission_budget_usd:.0f}")
+    if not m["started"]:
+        why = risk_gate(snap, cfg, tick)
+        if why != s.get("gate_reason"):
+            s["gate_reason"] = why
+            _emit(s, "risk_gate", mission=m["no"], tick=tick, blocked=why is not None, reason=why,
+                  market=snap.get("market"))
+        if why is not None:
+            return _idle(f"risk gate: {why}")
     # Before building: look for this mission's labels (a crash between POST and save leaves them behind).
     since = m["build_tick"] + 1 if m.get("build_unknown") else tick - TELEMETRY_FRESH_TICKS
     tel = _fresh_telemetry(snap, since)
@@ -818,6 +882,8 @@ class Runner:
         self.state = load_state(cfg.state_path)
         self.telemetry: dict | None = None
         self.telemetry_tick: int | None = None
+        self.market: dict | None = None
+        self.prices: list = []  # recent (tick, price) samples, for the peak
 
     def _flush(self, state: dict) -> None:
         for ev in state.pop("_events", []):
@@ -847,7 +913,27 @@ class Runner:
 
     def _snap(self, who: dict) -> dict:
         return {"tick": int(who["tick"]), "cash_usd": who.get("cash_usd"), "credit_debt": who.get("credit_debt"),
-                "telemetry": self.telemetry, "telemetry_tick": self.telemetry_tick}
+                "telemetry": self.telemetry, "telemetry_tick": self.telemetry_tick, "market": self.market}
+
+    async def _refresh_market(self, tick: int) -> None:
+        """Public, free reads for the risk gate; only while a mission is waiting to start."""
+        m = active_mission(self.state)
+        if not gate_enabled(self.cfg) or (m is not None and m.get("started")):
+            return
+        if self.market and tick - int(self.market["tick"]) < MARKET_MIN_GAP_TICKS:
+            return
+        try:
+            st1, mac = await self.client._send("GET", "/v1/market/macro")
+            st2, cat = await self.client._send("GET", "/v1/catalog")
+            price = mac["macro_economy"]["sectors"]["beamed_energy"]["clearing_price_usd"]
+            risk = next(n["collision_risk_pct"] for n in cat["nodes"]
+                        if isinstance(n, dict) and n.get("id") == self.cfg.destination)
+        except Exception as exc:  # a failed read leaves the old sample to go stale, which blocks
+            self.log({"service": "geo_campaign", "event": "market_failed", "error": repr(exc)[:200], "tick": tick})
+            return
+        self.prices = [(t, p) for t, p in self.prices if tick - t <= 400] + [(tick, float(price))]
+        self.market = {"tick": tick, "price_usd": float(price), "risk_pct": float(risk),
+                       "peak_price_usd": max(p for _, p in self.prices)}
 
     async def _post_pending(self, tick: int) -> None:
         p = self.state["pending"]
@@ -903,6 +989,7 @@ class Runner:
             else:
                 await self._collect(tick)
             return
+        await self._refresh_market(tick)
         state, d = next_actions(self.state, self._snap(who), self.cfg)
         if d.kind == "telemetry":
             self._flush(state)
