@@ -45,6 +45,8 @@ _EXPIRED = ("(? - tick >= ? OR (step IN (%s) AND ? > tick))" % ", ".join("'%s'" 
 DEDUP_RECEIPT_TICKS = 2  # receipts of an already-queued batch arrive within this many ticks
 QUARANTINE_TICKS = 16  # after a timeout, send nothing for one stream-retention window
 _KEY_PART = re.compile(r"^[A-Za-z0-9_.\-]+$")
+# What a burn's own receipt looks like: "Launched asm-1 -> leo_return (...)" (ICD 5.1), "ORBIT ACHIEVED (flt-...)".
+_LAUNCH_RECEIPT = re.compile(r"^\s*(launched\b|orbit achieved\b)", re.IGNORECASE)
 _ENUM_TYPES = {"Commodity": "commodities", "FlightPhase": "flight_phases", "ModuleKind": "modules",
                "PropellantType": "propellants"}
 
@@ -331,6 +333,10 @@ _OTHER_KINDS = r"\s*(bought|sold|refuel\w*|deployed|bound)\b"
 def _fits(action: dict, receipt: dict) -> bool:
     """Could this receipt be the answer to this action? Failures and queue notices have free wording,
     so those are taken by order."""
+    # The cancel of a queued burn must never take that burn's own receipt as its success (PR #94 review).
+    if action.get("kind") == "cancel_queued_command" and receipt["ok"] and not receipt["queued"] \
+            and _LAUNCH_RECEIPT.search(receipt["summary"] or ""):
+        return False
     if receipt["queued"]:
         return True
     if not receipt["ok"]:
@@ -431,9 +437,10 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
         last_first_tick = sent_tick + DEDUP_RECEIPT_TICKS if deduplicated else 2**62
         candidates = [
             {"seq": r[0], "tick": r[1], "ok": bool(r[2]), "created_id": None if r[5] else r[3], "summary": r[4],
-             "command_id": r[5], "queued": bool(r[5]), "execute_tick": r[6]}
+             "command_id": r[5], "queued": bool(r[5]), "execute_tick": r[6],
+             "queued_for_pass_tick": _stored(r[7]).get("queued_for_pass_tick") if r[5] else None}
             for r in conn.execute(
-                "SELECT seq, tick, ok, created_id, summary, command_id, execute_tick FROM action_receipts "
+                "SELECT seq, tick, ok, created_id, summary, command_id, execute_tick, payload_json FROM action_receipts "
                 "WHERE stream_epoch = ? AND seq > ? AND tick >= ? ORDER BY seq LIMIT 2000",
                 (epoch, after_seq or 0, first_tick))
         ]
@@ -443,7 +450,8 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
             # "accepted" frees the outbox; "queued" lets a mission see the queue notice (missions.py cancels
             # an onward burn queued to run after its window).
             response_json = json.dumps({**_stored(response_json), "accepted": True, "queued": [
-                {"seq": r["seq"], "command_id": r["command_id"], "execute_tick": r["execute_tick"]} for r in waiting]})
+                {"seq": r["seq"], "command_id": r["command_id"], "execute_tick": r["execute_tick"],
+                 "queued_for_pass_tick": r.get("queued_for_pass_tick")} for r in waiting]})
             with conn:
                 conn.execute("UPDATE actions_sent SET response_json = ? WHERE idempotency_key = ?", (response_json, key))
         if len(receipts) == len(actions) and not waiting:
