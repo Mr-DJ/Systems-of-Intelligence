@@ -136,10 +136,15 @@ For each PR, ask "is there a simpler or cheaper way?" and leave the suggestion a
 
 ## Decisions log
 
-- Money plan: **power beaming at `meo_ring`** (proposed; Dev 4 and the team to confirm). Table below.
+- Money plan, as of 1:20 PM (tick 3,350): **hold; no spend approved.** The live discussion is issue #54.
+  - The `meo_ring` proposal in the table below is **superseded**: `meo_ring` collision risk rose from about 1% to about 67%.
+  - Compute no longer pays: 397 PFLOP supplied against 101 of demand, $175.
+  - Under review: a PowerSat at `geo_ring` (3.6% risk, `beamed_energy` at $367). Heavy-3S (`bp-38505`) falls short of GEO from Andøya; the route via a new low-latitude pad costs about $1.36M and is not approved.
 - Home spaceport / azimuth: _(Dev 1 / Dev 4, at 10:45)_
 
-### Money plan table
+### Money plan table (12:17 PM snapshot, superseded)
+
+Kept as the record of the first comparison. Prices and debris have moved since; see the line above and issue #54.
 
 Live free data at tick 1,855–1,908 (12:17–12:19 PM): `/v1/catalog`, `/v1/market/macro`, `/v1/rfps`, `/v1/p2p/listings`, `/v1/leaderboard`, plus our own stream DB. Revenue is from `ground_segment/market.py`. No paid call was made.
 
