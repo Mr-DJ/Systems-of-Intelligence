@@ -50,8 +50,9 @@ def test_the_beam_is_never_switched_off_for_a_reading_that_does_not_threaten_the
 
 def test_heat_and_latch_up_do_cut_the_duty():
     step = _step()
-    assert step(dict(NOW, bus_temp_k=350.0), {})["duty_cycle"] == 0.0
-    assert 0.0 < step(dict(NOW, bus_temp_k=330.0), {})["duty_cycle"] < 1.0
+    assert step(dict(NOW, bus_temp_k=330.0), {})["duty_cycle"] == 1.0   # inside the 245..335 K band: full income
+    assert 0.0 < step(dict(NOW, bus_temp_k=345.0), {})["duty_cycle"] < 1.0
+    assert step(dict(NOW, bus_temp_k=360.0), {})["duty_cycle"] == 0.0
     cmd = step(dict(NOW, sel_latched=True), {})
     assert cmd["avionics_power_cycle"] == True and cmd["duty_cycle"] == 0.0  # noqa: E712
     assert cmd["enabled"] == True  # noqa: E712 - never latch the site off
