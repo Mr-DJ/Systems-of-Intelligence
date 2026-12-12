@@ -20,6 +20,8 @@ ALLOWED_KINDS = frozenset({"bind_site_autonomy"})
 SAT_PROGRAM = "edge-45218"
 YARD_PROGRAM = "edge-44916"
 REBIND_COOLDOWN_TICKS = 30
+# Assemblies a person put on a special program (GC11-S2: derated at 39% health, no avionics to repair).
+EXEMPT = set(filter(None, os.environ.get("GUARDIAN_EXEMPT", "asm-50115").split(",")))
 MIN_AGE_TICKS = 8         # GC11-S1 hit 503 K within ~45 ticks of deploy: act fast; the campaign binds at deploy
 FOREIGN_QUIET_TICKS = 5   # back off while another sender (geo_campaign, a person) has receipts this recent
 POLL_S = 20.0
@@ -109,7 +111,7 @@ def decide(packets: list[dict], state: dict, now_tick: int | None = None) -> lis
     actions = []
     for asm, a in sorted(assemblies.items()):
         prog = target_program(a.get("label"))
-        if prog is None:
+        if prog is None or asm in EXEMPT:
             continue
         if str(a.get("node_id") or "earth").startswith("earth") or a.get("in_transit"):
             continue

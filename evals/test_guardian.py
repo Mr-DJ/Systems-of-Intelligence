@@ -136,3 +136,7 @@ def test_geo_campaign_satellite_labels():
     assert g.target_program("GC7-S1") == g.SAT_PROGRAM
     assert g.target_program("GC12-S2") == g.SAT_PROGRAM
     assert g.target_program("GC7-R") is None
+
+
+def test_exempt_assembly_is_left_alone():
+    assert "asm-50115" in g.EXEMPT
