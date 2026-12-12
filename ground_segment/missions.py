@@ -1,6 +1,7 @@
 """Launch missions as a state machine stored in the `missions` table.
 
     PLANNED -> FUELED -> AWAITING_WEATHER -> LAUNCHED -> IN_TRANSIT -> ARRIVED -> DEPLOYED
+                     with `onward`: ... IN_TRANSIT -> AT_STOPOVER -> LAUNCHED -> IN_TRANSIT -> ARRIVED ...
                                    any failed or timed-out batch -> HOLD   (a person resumes it)
                                    a failed flight               -> FAILED
 
@@ -9,7 +10,8 @@ A mission only moves on what the stream told us: batch outcomes (from `action_re
 daemon carries on from where it was and never repeats a purchase.
 
 Money and safety rules enforced here:
-  * the paid steps ("fuel", "launch") are sent only after a person approves that step for that mission;
+  * the paid steps ("fuel", "launch", "onward") are sent only after a person approves that step for that
+    mission; "onward" can be approved before launch, so the stop at the first node is as short as possible;
   * no fuel purchase below the cash floor;
   * launch only when home weather is `clear`; `weather_override` is never sent;
   * nothing is retried automatically: a failed or unanswered batch parks the mission in HOLD.
@@ -21,12 +23,14 @@ Mission data (JSON):
   program_id  flight program bound for ascent before launch   optional
   kits        ["kit-..."]                                     carried on the launch, optional
   tof_hours, transfer_mode                                    passed to launch_transit when set
-  deploy_kit, deploy_label, site_program                      unpack a kit on arrival, then bind autonomy
+  onward      {"destination_node", "tof_hours", "transfer_mode"?, "assembly_id"?}
+              second leg: `destination_node` above is then a stopover, and this transfer is sent from it
+  deploy_kit, deploy_label, site_program                      unpack a kit at the final node, then bind autonomy
   cash_floor  minimum cash to keep                            default CASH_FLOOR
 
 CLI (never sends anything itself; the armed daemon does):
   python -m ground_segment.missions add <mission_id> '<json>'
-  python -m ground_segment.missions approve <mission_id> fuel|launch
+  python -m ground_segment.missions approve <mission_id> fuel|launch|onward
   python -m ground_segment.missions resume <mission_id>
   python -m ground_segment.missions list
 """
@@ -44,8 +48,8 @@ from .dispatcher import MAX_SPOT_TRADE_T, Resolved
 ROOT = Path(__file__).resolve().parent.parent
 CASH_FLOOR = 500_000.0
 MISSING_ASSEMBLY_TICKS = 40
-PAID_STEPS = ("fuel", "launch")
-ACTIVE = ("PLANNED", "FUELED", "AWAITING_WEATHER", "LAUNCHED", "IN_TRANSIT", "ARRIVED")
+PAID_STEPS = ("fuel", "launch", "onward")
+ACTIVE = ("PLANNED", "FUELED", "AWAITING_WEATHER", "LAUNCHED", "IN_TRANSIT", "AT_STOPOVER", "ARRIVED")
 GOOD_FLIGHT = ("success", "orbit_achieved")
 MIN_PERIAPSIS_M = 145_000  # PHYSICS_SPEC minimum stable periapsis
 PROPELLANTS = ("lox", "lch4", "lh2", "rp1", "xenon")
@@ -73,6 +77,16 @@ def _hold(m: Mission, reason: str) -> Mission:
 
 def _assembly(snapshot: dict, assembly_id: str) -> dict | None:
     return next((a for a in snapshot.get("assemblies", []) if a.get("assembly_id") == assembly_id), None)
+
+
+def _final_node(d: dict) -> str:
+    """Where the mission ends: the onward leg's destination when there is one."""
+    return (d.get("onward") or {}).get("destination_node") or d["destination_node"]
+
+
+def _target_node(d: dict) -> str:
+    """The node the craft is flying to now: the stopover until the onward burn has been sent."""
+    return _final_node(d) if d.get("onward_sent") else d["destination_node"]
 
 
 def _fuel_actions(d: dict) -> list[dict]:
@@ -111,6 +125,14 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
             if d.get("transfer_mode"):
                 launch["transfer_mode"] = d["transfer_mode"]
             return Step("launch", [launch])
+    elif m.state == "AT_STOPOVER":
+        if "onward" in approved:
+            leg = d["onward"]  # an orbital transfer: the server wants tof_hours and no azimuth
+            burn = {"kind": "launch_transit", "assembly_id": leg.get("assembly_id") or d["assembly_id"],
+                    "destination_node": leg["destination_node"], "tof_hours": float(leg["tof_hours"])}
+            if leg.get("transfer_mode"):
+                burn["transfer_mode"] = leg["transfer_mode"]
+            return Step("onward", [burn])
     elif m.state == "ARRIVED" and d.get("deploy_kit"):
         if not d.get("kit_deployed"):
             deploy = {"kind": "deploy_kit", "kit_id": d["deploy_kit"]}
@@ -120,7 +142,7 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
         # Bind autonomy to the real assembly id seen in telemetry, never to an id taken from a receipt
         # (a queued receipt's created_id is a qcmd-* command id).
         site = next((a for a in snapshot.get("assemblies", [])
-                     if a.get("label") == d.get("deploy_label") and a.get("node_id") == d["destination_node"]), None)
+                     if a.get("label") == d.get("deploy_label") and a.get("node_id") == _final_node(d)), None)
         if d.get("site_program") and site:
             return Step("bind-site", [{"kind": "bind_site_autonomy", "assembly_id": site["assembly_id"],
                                        "program_id": d["site_program"]}])
@@ -138,6 +160,9 @@ def on_batch(m: Mission, step: str, outcome: str, receipts: tuple[dict, ...] = (
     if step == "launch" and m.state == "AWAITING_WEATHER":
         return replace(m, state="LAUNCHED", data={**d, "transit_id": receipts[-1].get("created_id") if receipts else None,
                                                   "launched_tick": receipts[-1].get("tick") if receipts else None})
+    if step == "onward" and m.state == "AT_STOPOVER":
+        return replace(m, state="LAUNCHED", data={**d, "onward_sent": True,
+                                                  "launched_tick": receipts[-1].get("tick") if receipts else None})
     if step == "deploy" and m.state == "ARRIVED":
         d = {**d, "kit_deployed": True}
         return replace(m, state="ARRIVED" if d.get("site_program") else "DEPLOYED", data=d)
@@ -153,8 +178,8 @@ def on_telemetry(m: Mission, snapshot: dict, flight_outcome: str | None = None) 
         return replace(m, state="AWAITING_WEATHER")
     if m.state in ("LAUNCHED", "IN_TRANSIT"):
         asm = _assembly(snapshot, d["assembly_id"])
-        if asm and not asm.get("in_transit") and asm.get("node_id") == d["destination_node"]:
-            return replace(m, state="ARRIVED")
+        if asm and not asm.get("in_transit") and asm.get("node_id") == _target_node(d):
+            return replace(m, state="AT_STOPOVER" if d.get("onward") and not d.get("onward_sent") else "ARRIVED")
         if flight_outcome is not None and flight_outcome not in GOOD_FLIGHT:
             return replace(m, state="FAILED", data={**d, "failure": f"flight outcome {flight_outcome}"})
         if asm and asm.get("in_transit"):
@@ -198,6 +223,8 @@ def add(conn: sqlite3.Connection, mission_id: str, data: dict) -> Mission:
     if data.get("site_program") and not (data.get("deploy_kit") and data.get("deploy_label")):
         raise ValueError("site_program needs deploy_kit and deploy_label: autonomy is bound to the assembly "
                          "found in telemetry by that label")
+    if "onward" in data and not all(k in (data["onward"] or {}) for k in ("destination_node", "tof_hours")):
+        raise ValueError("onward needs destination_node and tof_hours (the server has no transfer solver)")
     existing = load(conn, mission_id)
     if existing:
         return existing
@@ -222,7 +249,7 @@ def resume(conn: sqlite3.Connection, mission_id: str) -> Mission:
     m = load(conn, mission_id)
     if m is None or m.state != "HOLD":
         raise ValueError(f"mission {mission_id!r} is not on HOLD")
-    step = {"PLANNED": "fuel", "AWAITING_WEATHER": "launch"}.get(m.data.get("hold_from"))
+    step = {"PLANNED": "fuel", "AWAITING_WEATHER": "launch", "AT_STOPOVER": "onward"}.get(m.data.get("hold_from"))
     data = {k: v for k, v in m.data.items() if k not in ("hold_from", "hold_reason")}
     data["approved"] = [s for s in data.get("approved", []) if s != step]
     m = replace(m, state=m.data.get("hold_from", "PLANNED"), data=data)

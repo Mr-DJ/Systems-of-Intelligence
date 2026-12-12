@@ -373,3 +373,96 @@ def test_a_weather_scrub_delays_the_launch_until_a_clear_pulse(db, stream, missi
 def test_a_transfer_time_is_passed_to_the_launch_when_the_mission_has_one():
     step = next_step(mission("AWAITING_WEATHER", approved=["launch"], tof_hours=120, transfer_mode="hohmann"), snap())
     assert step.actions[0]["tof_hours"] == 120.0 and step.actions[0]["transfer_mode"] == "hohmann"
+
+
+# ---------------------------------------------------------------- second leg (stopover, then onward)
+
+ONWARD = {"destination_node": "eml4_shipyard", "tof_hours": 96.0, "transfer_mode": "hohmann"}
+
+
+def two_leg(state, **data):
+    return mission(state, destination_node="sso_polar", onward=ONWARD, **data)
+
+
+def test_a_two_leg_mission_stops_at_the_first_node_instead_of_arriving():
+    m = on_telemetry(two_leg("IN_TRANSIT", launched_tick=100), snap(101, assemblies=[asm("sso_polar")]))
+    assert m.state == "AT_STOPOVER"
+
+
+def test_the_onward_burn_waits_for_its_own_approval():
+    assert next_step(two_leg("AT_STOPOVER", approved=["fuel", "launch"]), snap()) is None
+
+
+def test_an_approved_onward_burn_is_a_transfer_with_a_flight_time_and_no_azimuth():
+    step = next_step(two_leg("AT_STOPOVER", approved=["onward"]), snap())
+    assert step.name == "onward"
+    assert step.actions == [{"kind": "launch_transit", "assembly_id": "asm-1", "destination_node": "eml4_shipyard",
+                             "tof_hours": 96.0, "transfer_mode": "hohmann"}]
+
+
+def test_the_onward_burn_can_address_another_assembly_id():
+    onward = {**ONWARD, "assembly_id": "asm-7"}
+    step = next_step(mission("AT_STOPOVER", destination_node="sso_polar", onward=onward, approved=["onward"]), snap())
+    assert step.actions[0]["assembly_id"] == "asm-7"
+
+
+def test_after_the_onward_burn_the_mission_arrives_only_at_the_final_node():
+    m = on_batch(two_leg("AT_STOPOVER"), "onward", "done", ({"ok": True, "tick": 140, "created_id": "trn-2"},))
+    assert m.state == "LAUNCHED" and m.data["launched_tick"] == 140 and m.data["onward_sent"] is True
+    assert on_telemetry(m, snap(141, assemblies=[asm("sso_polar")])).state == "LAUNCHED"  # still at the stopover
+    m = on_telemetry(m, snap(142, assemblies=[asm("sso_polar", in_transit=True)]))
+    assert m.state == "IN_TRANSIT"
+    assert on_telemetry(m, snap(400, assemblies=[asm("eml4_shipyard")])).state in ("ARRIVED", "DEPLOYED")
+
+
+def test_the_onward_burn_is_sent_once():
+    m = on_batch(two_leg("AT_STOPOVER", approved=["onward"]), "onward", "done")
+    assert next_step(m, snap(assemblies=[asm("sso_polar")])) is None
+
+
+def test_a_failed_onward_burn_holds_the_mission_and_resume_needs_a_fresh_approval(db):
+    ms.save(db, on_batch(two_leg("AT_STOPOVER", approved=["onward"]), "onward", "failed",
+                         ({"ok": False, "summary": "insufficient delta-v"},)))
+    held = ms.load(db, "m1")
+    assert held.state == "HOLD" and "insufficient delta-v" in held.data["hold_reason"]
+    back = ms.resume(db, "m1")
+    assert back.state == "AT_STOPOVER" and "onward" not in back.data["approved"]
+
+
+def test_the_site_program_is_bound_at_the_final_node_of_a_two_leg_mission():
+    m = two_leg("ARRIVED", onward_sent=True, deploy_kit="kit-a", deploy_label="Site-1", site_program="edge-1",
+                kit_deployed=True)
+    stop = {"assembly_id": "asm-8", "label": "Site-1", "node_id": "sso_polar", "in_transit": False}
+    final = {"assembly_id": "asm-9", "label": "Site-1", "node_id": "eml4_shipyard", "in_transit": False}
+    assert next_step(m, snap(assemblies=[stop])) is None
+    assert next_step(m, snap(assemblies=[final])).actions[0]["assembly_id"] == "asm-9"
+
+
+def test_an_onward_leg_needs_a_destination_and_a_flight_time(db):
+    with pytest.raises(ValueError):
+        ms.add(db, "m2", {**BASE, "onward": {"destination_node": "eml4_shipyard"}})
+
+
+def test_onward_can_be_approved_before_launch(db):
+    ms.add(db, "m1", {**BASE, "destination_node": "sso_polar", "onward": ONWARD})
+    assert "onward" in ms.approve(db, "m1", "onward").data["approved"]
+
+
+def test_the_onward_burn_matches_the_live_schema():
+    spec = dispatcher.load_spec()
+    step = next_step(two_leg("AT_STOPOVER", approved=["onward"]), snap())
+    assert [e for a in step.actions for e in dispatcher.validate_action(a, spec)] == []
+
+
+def test_a_two_leg_mission_sends_the_onward_burn_through_the_daemon(db, stream):
+    mission_spec = dispatcher.load_spec()  # the full server schema: the conftest copy has no tof_hours
+    ms.add(db, "m1", {**BASE, "destination_node": "sso_polar", "onward": ONWARD, "approved": ["onward"]})
+    ms.save(db, Mission("m1", "IN_TRANSIT", {**ms.load(db, "m1").data, "launched_tick": 100}))
+    ground = Ground(db, stream, mission_spec)
+    ground.tick(110, assemblies=[asm("sso_polar")])
+    assert ground.state() == "AT_STOPOVER"
+    ground.tick(111, assemblies=[asm("sso_polar")])
+    assert sent(db, "SELECT step FROM actions_sent") == [("onward",)]  # once, not once per tick
+    assert json.loads(ground.posted[0])["actions"] == [
+        {"kind": "launch_transit", "assembly_id": "asm-1", "destination_node": "eml4_shipyard",
+         "tof_hours": 96.0, "transfer_mode": "hohmann"}]
