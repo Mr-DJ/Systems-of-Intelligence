@@ -104,13 +104,10 @@ def hold_reason(actions: list[dict], snapshot: dict) -> str | None:
         return f"held: cash {snapshot.get('cash', 0.0):,.0f} below floor {CASH_FLOOR:,.0f}"
     nodes = {a.get("assembly_id"): a.get("node_id", "") for a in snapshot.get("assemblies") or []}
     # An assembly we cannot see is treated as on Earth: holding is the safe side.
-    from_earth = any(a.get("kind") == "launch_transit" and nodes.get(a.get("assembly_id"), "earth").startswith("earth")
+    from_earth = any(a.get("kind") == "launch_transit" and (nodes.get(a.get("assembly_id")) or "earth").startswith("earth")
                      for a in actions)
     if from_earth:  # every Earth launch goes through a mission, where the launch commit criteria apply
         return "held: an Earth launch is not sent from a directive; fly it as a mission (missions add / approve)"
-    clearance = (snapshot.get("home_weather") or {}).get("clearance")
-    if from_earth and clearance != "clear":
-        return f"held: home weather is {clearance or 'unknown'}, not clear"
     return None
 
 

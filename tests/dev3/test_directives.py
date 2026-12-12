@@ -199,3 +199,14 @@ def test_new_decisions_wait_while_a_batch_is_unresolved(db, spec):
     third = propose(db, [FREE], created_tick=7)
     assert daemon.tick_once(db, spec, policy, {**RICH, "tick": 11}, armed=True) == []
     assert status(db, third) == "pending"
+
+
+def test_a_launch_directive_for_a_craft_in_transit_with_no_node_does_not_crash_the_tick(db, spec):
+    # Found by the invariant search: an in-transit assembly can report node_id null; hold_reason called
+    # .startswith on it, raised, and wedged every tick (missions included) until the craft landed.
+    d = propose(db, [LAUNCH])
+    with db:
+        db.execute("UPDATE directives SET status = 'approved' WHERE id = ?", (d,))
+    moving = {**RICH, "tick": 11, "assemblies": [{"assembly_id": "asm-1", "node_id": None, "in_transit": True}]}
+    assert daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), moving, armed=True) == []
+    assert status(db, d) == "approved"
