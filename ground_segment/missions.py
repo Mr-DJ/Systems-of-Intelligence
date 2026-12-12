@@ -42,6 +42,16 @@ ascent of this flight program is on record in `flight_logs`, the payload is insi
 vehicle is on the pad and healthy, and the telemetry is fresh. Otherwise nothing is sent and the reasons
 are written once to `decisions` as an alert.
 
+A queued onward burn (store-and-forward): the receipt can be a queue notice ("QUEUED FOR PASS (qcmd-...)",
+with command_id and execute_tick) instead of the burn itself. If execute_tick is after the window's departure
+tick the burn would be solved late, so the mission closes that batch, sends one free `cancel_queued_command`
+(step "cancel-onward") and, once the cancel is done, waits for the next window with the same approval. A
+failed or unanswered cancel parks the mission in HOLD with an alert (the late burn may still execute). An
+on-time queued burn is left alone. ASSUMED, NOT VERIFIED: that a queued burn can be cancelled before its
+queued_for_pass_tick uplink; that the cancel answers with one receipt (its wording is unknown, so it is
+matched by order); that a cancelled command sends no execution receipt. We have no recorded sample of a
+queued onward burn.
+
 CLI (never sends anything itself; the armed daemon does):
   python -m ground_segment.missions add <mission_id> '<json>'
   python -m ground_segment.missions approve <mission_id> fuel|launch|onward
@@ -59,7 +69,7 @@ import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .dispatcher import MAX_SPOT_TRADE_T, QUARANTINE_TICKS, RECEIPT_TIMEOUT_TICKS, Resolved
+from .dispatcher import MAX_SPOT_TRADE_T, QUARANTINE_TICKS, RECEIPT_TIMEOUT_TICKS, Resolved, _stored, close_cancelled
 
 ROOT = Path(__file__).resolve().parent.parent
 CASH_FLOOR = 500_000.0
@@ -225,6 +235,9 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
             return Step("launch", [launch])
     elif m.state == "AT_STOPOVER":
         leg, tick = d["onward"], snapshot.get("tick", 0)
+        queued = d.get("onward_queued") or {}
+        if queued.get("late"):  # free, so no approval; repeated only if it never reached the outbox
+            return Step("cancel-onward", [{"kind": "cancel_queued_command", "command_id": queued["command_id"]}])
         timed = bool(_windows(leg))
         window = _next_window(leg, tick)  # (tick to send on, tof_hours), or None when every window is past
         # A craft left waiting with no site program overheats and stops dodging debris (our own stream,
@@ -265,6 +278,8 @@ def on_batch(m: Mission, step: str, outcome: str, receipts: tuple[dict, ...] = (
     """The mission after one of its batches resolved (done | failed | timeout)."""
     if step == "bind-craft":  # never a reason to stop: the onward burn matters more than the bind
         return replace(m, data={**m.data, "craft_bind": outcome})
+    if step == "cancel-onward":
+        return _after_cancel(m, outcome)
     if outcome != "done":
         why = "; ".join(r.get("summary") or "" for r in receipts if not r.get("ok")) or "no receipt"
         return _hold(m, f"{step} {outcome}: {why}")
@@ -283,6 +298,19 @@ def on_batch(m: Mission, step: str, outcome: str, receipts: tuple[dict, ...] = (
     if step == "bind-site" and m.state == "ARRIVED":
         return replace(m, state="DEPLOYED")
     return m
+
+
+def _after_cancel(m: Mission, outcome: str) -> Mission:
+    """A person already approved this burn, so "onward" stays approved for the next window."""
+    data = {k: v for k, v in m.data.items() if k != "onward_queued"}
+    q = m.data.get("onward_queued") or {}
+    if outcome == "done":  # the spent window is already past by tick; recorded for the operator
+        spent = data.get("spent_windows", []) + [q.get("depart_tick")]
+        return replace(m, data={**data, "onward_sent": False, "spent_windows": spent})
+    return _hold(replace(m, data={**data, "onward_cancel_failed": q}),
+                 f"cancel of the late onward burn {outcome}: the burn {q.get('command_id')} may still execute at "
+                 f"tick {q.get('execute_tick')}, after its window (departure tick {q.get('depart_tick')}). "
+                 "Check the craft before resuming")
 
 
 def on_telemetry(m: Mission, snapshot: dict, flight_outcome: str | None = None) -> Mission:
@@ -421,6 +449,7 @@ class MissionPolicy:
         intents = []
         for m in active(conn):
             m = self._catch_up(conn, m, snapshot["tick"])
+            m = self._queued_onward(conn, m, snapshot["tick"])
             if m.state not in ACTIVE:
                 continue
             moved = on_telemetry(m, snapshot, self._flight_outcome(conn, m))
@@ -482,6 +511,35 @@ class MissionPolicy:
             alert(conn, tick or stream_tick(conn) or 0, after.mission_id,
                   f"mission {after.mission_id} is on HOLD at the stopover {after.data['destination_node']}: "
                   f"{after.data.get('hold_reason')}. The craft is waiting there until a person resumes it")
+
+    @staticmethod
+    def _queued_onward(conn: sqlite3.Connection, m: Mission, tick: int) -> Mission:
+        """Record the queue notice of the open onward batch on the mission. When it would execute after the
+        window's departure tick, mark the batch applied and close it in the outbox (next_step then sends the
+        cancel). The notice reaches us only through actions_sent: reconcile stores it there when it marks
+        the batch accepted, and emits no Resolved until the execution receipt. Safe to repeat after a crash."""
+        leg = m.data.get("onward") or {}
+        if m.state != "AT_STOPOVER" or not _windows(leg):
+            return m
+        row = conn.execute("SELECT idempotency_key, tick, response_json FROM actions_sent WHERE mission = ? "
+                           "AND step = 'onward' AND outcome IS NULL ORDER BY rowid DESC LIMIT 1",
+                           (m.mission_id,)).fetchone()
+        notice = (_stored(row[2]).get("queued") or [None])[0] if row else None
+        if notice is None:
+            return m
+        q = m.data.get("onward_queued") or {}
+        if q.get("key") != row[0]:
+            depart = row[1] + int(leg.get("lead_ticks", 1))  # the batch was decided on the window's send tick
+            q = {"key": row[0], "command_id": notice["command_id"], "execute_tick": notice["execute_tick"],
+                 "depart_tick": depart, "late": (notice["execute_tick"] or 0) > depart}
+            data = {**m.data, "onward_queued": q}
+            if q["late"]:
+                data["applied"] = data.get("applied", []) + [row[0]]
+            m = replace(m, data=data)
+            save(conn, m, tick)
+        if q["late"]:
+            close_cancelled(conn, row[0], [notice["seq"]])
+        return m
 
     @staticmethod
     def _catch_up(conn: sqlite3.Connection, m: Mission, tick: int) -> Mission:

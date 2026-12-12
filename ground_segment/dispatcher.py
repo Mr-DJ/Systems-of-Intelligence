@@ -425,7 +425,10 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
         receipts = match_receipts(actions, candidates, last_first_tick, used)
         waiting = [r for r in receipts if r["pending"]]
         if len(receipts) == len(actions) and waiting and not stored.get("accepted"):
-            response_json = json.dumps({**_stored(response_json), "accepted": True})  # frees the outbox
+            # "accepted" frees the outbox; "queued" lets a mission see the queue notice (missions.py cancels
+            # an onward burn queued to run after its window).
+            response_json = json.dumps({**_stored(response_json), "accepted": True, "queued": [
+                {"seq": r["seq"], "command_id": r["command_id"], "execute_tick": r["execute_tick"]} for r in waiting]})
             with conn:
                 conn.execute("UPDATE actions_sent SET response_json = ? WHERE idempotency_key = ?", (response_json, key))
         if len(receipts) == len(actions) and not waiting:
@@ -447,3 +450,16 @@ def reconcile(conn: sqlite3.Connection, current_tick: int, timeout_ticks: int = 
                          (outcome, json.dumps(stored), key))
         resolved.append(Resolved(key, mission, step, outcome, tuple(receipts)))
     return resolved
+
+
+def close_cancelled(conn: sqlite3.Connection, key: str, receipt_seqs: list[int]) -> None:
+    """Close an accepted batch whose queued command is being cancelled. reconcile stops matching receipts
+    to it (the cancel's own receipt could otherwise be taken as its execution receipt), and its queue
+    notice stays owned. Outcome 'cancelled'; the mission has already marked it applied."""
+    row = conn.execute("SELECT response_json FROM actions_sent WHERE idempotency_key = ? AND outcome IS NULL",
+                       (key,)).fetchone()
+    if row is None:
+        return
+    with conn:
+        conn.execute("UPDATE actions_sent SET outcome = 'cancelled', response_json = ? WHERE idempotency_key = ?",
+                     (json.dumps({**_stored(row[0]), "receipt_seqs": receipt_seqs}), key))
