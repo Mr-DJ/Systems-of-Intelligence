@@ -12,6 +12,10 @@ nodes and a porkchop search that returns the `tof_hours` to put on
 `launch_transit`. Run it on a fresh catalog pull:
 
     python -m ground_segment.lambert leo_return llo_depot --window 60
+
+Mission plan for the control loop (1-tick windows, margin against the dv left at the stopover, mission JSON):
+
+    python -m ground_segment.lambert plan sso_polar eml4_shipyard --dv-available 4.87 --after 2950
 """
 
 from __future__ import annotations
@@ -195,14 +199,16 @@ def _vsub(a, b):
 
 
 def evaluate_transfer(eph: "astro.Ephemeris", from_node: str, to_node: str, depart_tick: float,
-                      tof_hours: float) -> Transfer:
-    """Cheapest of the prograde / retrograde single-rev solutions for this (depart, tof)."""
+                      tof_hours: float, prograde: bool | None = None) -> Transfer:
+    """Cheapest of the prograde / retrograde single-rev solutions for this (depart, tof).
+
+    `prograde` True/False evaluates only that way round (the `cross(r1, r2).z` convention of `lambert`)."""
     t0 = depart_tick * SIM_HOURS_PER_TICK
     t1 = t0 + tof_hours
     tof_s = tof_hours * 3600.0
     sa, sb = _system(eph, from_node), _system(eph, to_node)
     best = None
-    for prograde in (True, False):
+    for prograde in ((True, False) if prograde is None else (prograde,)):
         try:
             if sa == sb == "earth":
                 dv1, dv2, regime = _earth_system(eph, from_node, to_node, t0, t1, tof_s, prograde)
@@ -305,6 +311,143 @@ def porkchop(eph: "astro.Ephemeris", from_node: str, to_node: str, depart_ticks:
     return sorted(out, key=lambda s: s.dv_total_ms)
 
 
+# --------------------------------------------------------------------------- mission plan (control loop input)
+# Departing a low orbit, the cost swings by several km/s from one tick to the next: a tick is 8.64 h, which moves
+# the craft about 0.34 of a revolution round sso_polar (period 1.618 h), so the departure point repeats on a
+# 3-tick cycle. Only a 1-tick scan finds the cheap ticks, and a burn that executes one tick late is evaluated by
+# the server at (depart + 1, same tof_hours), usually several km/s dearer. `late_dv_ms` shows that cost.
+@dataclass
+class Window:
+    depart_tick: int
+    tof_hours: float
+    arrive_tick: float
+    dv_total_ms: float
+    margin_ms: float
+    low_margin: bool
+    prograde: bool
+    other_way_dv_ms: float | None  # same (depart, tof) the other way round, in case the server picks that one
+    late_dv_ms: float | None  # same tof_hours evaluated one tick later (burn executed late)
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def _dv_or_none(eph, a, b, tick, tof, prograde=None) -> float | None:
+    try:
+        return evaluate_transfer(eph, a, b, tick, tof, prograde=prograde).dv_total_ms
+    except ValueError:
+        return None
+
+
+def mission_windows(eph: "astro.Ephemeris", from_node: str, to_node: str, start_tick: int, n_ticks: int,
+                    dv_available_ms: float, min_margin_ms: float = 300.0, top: int = 10,
+                    max_tof_hours: float | None = None) -> list[Window]:
+    """Cheapest departure windows in [start_tick, start_tick + n_ticks) at 1-tick resolution, cheapest first.
+
+    Pure: no network. `tof_hours` is rounded to 0.01 h and every dv is re-evaluated at the rounded value, so the
+    numbers describe exactly what a `launch_transit` with that tof_hours would be costed at."""
+    if n_ticks <= 0:
+        raise ValueError("n_ticks must be positive")
+    rows = []
+    for tick in range(int(start_tick), int(start_tick) + int(n_ticks)):
+        try:
+            s = best_tof(eph, from_node, to_node, tick, max_tof_hours=max_tof_hours)
+        except ValueError:
+            continue
+        tof = round(s.tof_hours, 2)
+        try:
+            s = evaluate_transfer(eph, from_node, to_node, tick, tof)
+        except ValueError:
+            continue
+        pro = _dv_or_none(eph, from_node, to_node, tick, tof, prograde=True)
+        prograde = pro is not None and abs(pro - s.dv_total_ms) < 1e-6
+        margin = dv_available_ms - s.dv_total_ms
+        rows.append(Window(tick, tof, s.arrive_tick, s.dv_total_ms, margin, margin < min_margin_ms, prograde,
+                           _dv_or_none(eph, from_node, to_node, tick, tof, prograde=not prograde),
+                           _dv_or_none(eph, from_node, to_node, tick + 1, tof)))
+    rows.sort(key=lambda w: w.dv_total_ms)
+    return rows[:top]
+
+
+def check_azimuth(spaceport: dict, azimuth_deg: float) -> None:
+    lo, hi = float(spaceport["min_azimuth_deg"]), float(spaceport["max_azimuth_deg"])
+    if not lo <= azimuth_deg <= hi:
+        raise ValueError(f"azimuth {azimuth_deg} is outside {spaceport.get('id')}'s corridor [{lo}, {hi}]")
+
+
+def mission_json(window: Window, assembly_id: str, stopover: str, destination: str, launch_azimuth_deg: float,
+                 transfer_mode: str = "lambert", kits: list[str] | None = None) -> dict:
+    """Mission data in the shape `python -m ground_segment.missions add <id> '<json>'` accepts (two legs)."""
+    data: dict = {"assembly_id": assembly_id, "destination_node": stopover,
+                  "launch_azimuth_deg": float(launch_azimuth_deg)}
+    if kits:
+        data["kits"] = list(kits)
+    data["onward"] = {"destination_node": destination, "tof_hours": round(window.tof_hours, 2),
+                      "transfer_mode": transfer_mode, "depart_tick": int(window.depart_tick)}
+    return data
+
+
+def format_plan(windows: list[Window], dv_available_ms: float, min_margin_ms: float) -> str:
+    lines = [f"dv available {dv_available_ms:.0f} m/s; flag margin < {min_margin_ms:.0f} m/s",
+             f"{'depart':>7} {'tof_h':>8} {'arrive':>7} {'dv_tot':>7} {'margin':>7} {'way':>5} "
+             f"{'other':>7} {'late+1':>7}  flag"]
+    for w in windows:
+        fmt = (lambda v: f"{v:>7.0f}" if v is not None else f"{'-':>7}")
+        lines.append(f"{w.depart_tick:>7} {w.tof_hours:>8.2f} {w.arrive_tick:>7.1f} {w.dv_total_ms:>7.0f} "
+                     f"{w.margin_ms:>7.0f} {'pro' if w.prograde else 'retro':>5} {fmt(w.other_way_dv_ms)} "
+                     f"{fmt(w.late_dv_ms)}  {'LOW MARGIN' if w.low_margin else 'ok'}")
+    return "\n".join(lines)
+
+
+def _plan_main(argv: list[str]) -> None:
+    import argparse
+    import json
+
+    import httpx
+
+    ap = argparse.ArgumentParser(prog="python -m ground_segment.lambert plan",
+                                 description="Best 1-tick departure windows from a stopover node, with the margin "
+                                             "against the dv available there, and the two-leg mission JSON.")
+    ap.add_argument("stopover")
+    ap.add_argument("destination")
+    ap.add_argument("--dv-available", type=float, required=True, help="km/s left at the stopover node")
+    ap.add_argument("--min-margin", type=float, default=300.0, help="m/s; windows below are flagged")
+    ap.add_argument("--after", type=int, default=0, help="first departure tick (default: the live tick)")
+    ap.add_argument("--window", type=int, default=300, help="departure ticks to search, 1-tick steps")
+    ap.add_argument("--top", type=int, default=8)
+    ap.add_argument("--max-tof", type=float, default=None, help="hours")
+    ap.add_argument("--spaceport", default="earth_andoya")
+    ap.add_argument("--azimuth", type=float, default=-20.0)
+    ap.add_argument("--assembly-id", default="asm-HEAVY3S-TBD")
+    ap.add_argument("--kit", action="append", default=None, help="kit id carried on the launch (repeatable)")
+    ap.add_argument("--transfer-mode", default="lambert")
+    ap.add_argument("--base-url", default="https://space-race.durableintel.com")
+    a = ap.parse_args(argv)
+    cat = httpx.get(f"{a.base_url}/v1/catalog", timeout=30).json()
+    port = next((p for p in cat.get("earth_spaceports", []) if p["id"] == a.spaceport), None)
+    if port is None:
+        raise SystemExit(f"unknown spaceport {a.spaceport}")
+    check_azimuth(port, a.azimuth)
+    eph = astro.Ephemeris(cat)
+    live = int(cat["tick"])
+    start = max(live, a.after)
+    dv_ms = a.dv_available * 1000.0
+    wins = mission_windows(eph, a.stopover, a.destination, start, a.window, dv_ms, a.min_margin, a.top, a.max_tof)
+    print(f"live tick {live}; {a.stopover} -> {a.destination}, departures {start}..{start + a.window - 1}")
+    print(format_plan(wins, dv_ms, a.min_margin))
+    print("way = Lambert branch by the ecliptic-z convention; other = the other branch at the same depart/tof; "
+          "late+1 = same tof_hours if the burn executes one tick late")
+    ok = [w for w in wins if not w.low_margin]
+    if not ok:
+        print("no window clears the margin; no mission JSON printed")
+        return
+    best = ok[0]
+    print(f"mission JSON for the cheapest window, depart {best.depart_tick}: the craft must be at {a.stopover} "
+          f"before then, and the burn must execute at that tick (see late+1)")
+    print(json.dumps(mission_json(best, a.assembly_id, a.stopover, a.destination, a.azimuth, a.transfer_mode,
+                                  a.kit)))
+
+
 def _main(argv: list[str] | None = None) -> None:
     import argparse
     import json
@@ -318,6 +461,9 @@ def _main(argv: list[str] | None = None) -> None:
     ap.add_argument("--step", type=int, default=1)
     ap.add_argument("--top", type=int, default=10)
     ap.add_argument("--base-url", default="https://space-race.durableintel.com")
+    argv = list(argv if argv is not None else __import__("sys").argv[1:])
+    if argv[:1] == ["plan"]:
+        return _plan_main(argv[1:])
     a = ap.parse_args(argv)
     # Always a fresh public catalog pull: its `tick` is the live tick, so windows never start in the past.
     cat = httpx.get(f"{a.base_url}/v1/catalog", timeout=30).json()
