@@ -26,13 +26,13 @@ def step_site(telem, mem):
     t = num(telem, "bus_temp_k", 290.0)
     cmd = {"enabled": True, "coolant_loop": "dual", "auto_repair": True, "heater_kw": 0.0}
     duty = 1.0
-    # thermal: full duty up to 335 K (the cookbook's band is 245..335 K and the server throttles from 345 K),
-    # derate above that, stop above 355 K (runaway damage starts at 395 K); heat below 245 K.
-    # PowerSat-1 on one coolant loop warmed 0.28 K per tick at full duty, so a taper from 320 K gave income away.
-    if t > 355.0:
+    # thermal: full duty up to 335 K (the top of the cookbook's 245..335 K band), then down to 0 at 345 K, where
+    # the server starts throttling anyway; heat below 245 K. PowerSat-1 warmed 0.28 K per tick for most of its
+    # life but 2 to 9 K per tick at the end (346 K at tick 4380, 405 K at 4394), so the cut cannot wait.
+    if t >= 345.0:
         duty = 0.0
     elif t > 335.0:
-        duty = 1.0 - 0.8 * (t - 335.0) / 20.0
+        duty = 1.0 - (t - 335.0) / 10.0
     if t < 245.0:
         cmd["heater_kw"] = clamp((250.0 - t) * 2.0, 0.0, 40.0)
     # coolant: leave a leaking loop and never go back onto it
