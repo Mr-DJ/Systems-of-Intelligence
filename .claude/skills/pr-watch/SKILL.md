@@ -27,7 +27,7 @@ Watch every open PR in this repo every 10 seconds and act on changes. The same p
 ## Your own PRs (`[mine]`)
 
 - **New review comments or threads:** fix each point, editing **only files your role owns**. If a fix needs another role's file, say so in a reply and leave the change to them. Push, then reply to each comment saying what changed (commit SHA).
-- **Merge** (`gh pr merge N --squash --delete-branch`) only when there is an APPROVED review from someone other than you, no outstanding CHANGES_REQUESTED, and checks pass (if any are configured).
+- **Merge** (`gh pr merge N --squash --delete-branch`) only when **the Evaluator** has an APPROVED review on it (TEAM_PLAN ground rule: the Evaluator approves before merge; find the Evaluator's GitHub login in TEAM_PLAN's role table or ask your human), no CHANGES_REQUESTED is outstanding, and checks pass if any are configured. An approval from another teammate alone is not enough. Exception: a live emergency fix that TEAM_PLAN allows to merge first, but only if your human says so.
 
 ## Every comment or review you post
 
