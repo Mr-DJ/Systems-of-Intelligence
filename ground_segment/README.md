@@ -25,6 +25,7 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e '.[de
 | `groundseg econ zerog` | Margins per batch for zero-g manufacturing, Earth inputs against export index prices. |
 | `groundseg budget mod=N ... --node X` | Power, thermal, battery, mass and cost check for a module list. Use it before registering a blueprint. |
 | `groundseg ephem` | Fits the ephemeris and shows residuals against the server's `state_vector`s. |
+| `groundseg ingest` | Optional. Persistent WebSocket stream ingestor into SQLite. Needs `SPACERACE_API_TOKEN` in `.env`. |
 
 ## Physics notes (checked against the live catalog)
 

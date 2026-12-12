@@ -1,4 +1,4 @@
-"""groundseg CLI: strategy-side physics and economics tools .
+"""groundseg CLI: strategy-side physics and economics tools (plus the optional stream ingestor).
 
 Public data (catalog, macro) needs no token. Examples:
   groundseg catalog --refresh
@@ -10,6 +10,7 @@ Public data (catalog, macro) needs no token. Examples:
   groundseg econ credit 1000000 500
   groundseg econ zerog
   groundseg budget compute_cluster=1 solar_power_transmitter=1 radiator=1 battery_bank=1 --node geo_ring
+  groundseg ingest            # needs SPACERACE_API_TOKEN
 """
 from __future__ import annotations
 
@@ -191,6 +192,13 @@ def cmd_budget(a):
     _print(power_thermal_budget(mods, cat["modules"], sunlit_duty=duty, T_sink=a.t_sink))
 
 
+def cmd_ingest(a):
+    from .ingestor import run_forever
+    cfg = config.load()
+    cfg.require_token()
+    asyncio.run(run_forever(cfg))
+
+
 def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     p = argparse.ArgumentParser(prog="groundseg", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -227,6 +235,8 @@ def main(argv=None):
     s.add_argument("modules", nargs="+"); s.add_argument("--node", default="leo_return")
     s.add_argument("--t-sink", type=float, default=250.0)
     s.set_defaults(fn=cmd_budget)
+
+    sub.add_parser("ingest", help="(optional) persistent WebSocket stream ingestor").set_defaults(fn=cmd_ingest)
 
     a = p.parse_args(argv)
     a.fn(a)
