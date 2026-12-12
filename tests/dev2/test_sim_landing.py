@@ -185,6 +185,35 @@ def test_lander_survives_zero_thrust_telemetry():
             assert set(cmd) <= sim_landing.LANDING_KEYS and -180.0 <= cmd["pitch_deg"] <= 180.0
 
 
+def test_sim_can_report_only_the_active_engines_thrust():
+    """thrust_telem="active": max_thrust_kn covers the engines burning in the last command, 0 while coasting."""
+    seen = []
+
+    def spy(telem, mem):
+        seen.append(telem["max_thrust_kn"])
+        return {"throttle": 1.0 if len(seen) == 2 else 0.0, "active_engines": 3, "pitch_deg": 180.0}
+
+    sim_landing.fly(spy, t_max=2.0, thrust_telem="active")
+    assert seen[0] == 0.0 and seen[1] == 0.0
+    assert seen[2] == pytest.approx(3 * 890.0, rel=0.02)
+    assert seen[3] == 0.0
+
+
+@pytest.mark.parametrize("area_mode", ["design", "fuel"])
+def test_lander_does_not_depend_on_max_thrust_while_coasting(area_mode):
+    """The spec does not say what max_thrust_kn reads with engines off or with fewer engines active."""
+    asc = sim_ascent.fly(sim_ascent.load_step(ASCENT_RECOVERY), az=-20.0, payload=12.5)
+    res = sim_landing.fly(sim_landing.load_step(LANDER), init=asc["sep_state"], az=-20.0, area_mode=area_mode,
+                          thrust_telem="active")
+    assert res["outcome"] == "landed", res
+    assert res["peak_q"] <= 66_000.0 and res["peak_g"] <= 13.0 and res["fuel_left_t"] >= 2.0
+
+
+def test_lander_lands_from_the_stand_default_with_active_only_thrust_telemetry():
+    res = sim_landing.fly(sim_landing.load_step(LANDER), thrust_telem="active")
+    assert res["outcome"] == "landed", res
+
+
 def test_recovery_ascent_keeps_a_bigger_stage_1_reserve_and_still_reaches_orbit():
     assert lint_vm.lint_vm_source(ASCENT_RECOVERY, "step") == []
     res = sim_ascent.fly(sim_ascent.load_step(ASCENT_RECOVERY), az=-20.0, payload=12.5)

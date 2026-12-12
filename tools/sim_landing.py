@@ -15,6 +15,7 @@ What the spec does not say, so the sweep covers a range instead of trusting one 
   * Whether `m_prop_s1_t` in A_ref = clamp(6.5 + 0.045 * m_prop_s1_t, 7, 28) is the stage's design load
     (410 t -> 24.95 m^2, --area design) or the fuel left (about 7.8 m^2, --area fuel). Both are swept.
   * Whether `load` counts drag. This sim counts thrust + drag (the stricter reading).
+  * What `max_thrust_kn` reads with engines off or with fewer engines burning (thrust_telem "all" / "active").
 The sweep gates on the design-load reading with drag x0.8 / x1.0 / x1.2 for every start. The fuel-left reading
 is gated from flight_sw/ascent_v3.py (48 t Stage 1 reserve), which keeps enough fuel to brake without the drag.
 From ascent_v2.py (28 t) and the lighter stand starts that reading cannot be flown; those cells print as "info".
@@ -90,9 +91,12 @@ def _bad(cmd) -> str | None:
 
 
 def fly(step, init=None, lat=asc.HOME_LAT, az=90.0, elev=asc.HOME_ELEV, v_rot=None, seed=None,
-        area_mode="design", cd_scale=1.0, t_max=1500.0, verbose=False):
+        area_mode="design", cd_scale=1.0, thrust_telem="all", t_max=1500.0, verbose=False):
     """Fly one recovery. Returns a dict with `outcome`:
     landed | landed_outside_zone | crash_touchdown_speed | rud_aero | rud_g_load | bad_command | script_error | timeout
+
+    thrust_telem: what `max_thrust_kn` reports, which the spec leaves open. "all" = every engine at the current
+    back-pressure; "active" = only the engines burning in the previous command (0 while coasting).
     """
     rng = random.Random(seed)
     atm_disp = rng.uniform(0.985, 1.015) if seed is not None else 1.0
@@ -109,6 +113,7 @@ def fly(step, init=None, lat=asc.HOME_LAT, az=90.0, elev=asc.HOME_ELEV, v_rot=No
     peak_q = peak_g = peak_qdot = 0.0
     g_now = 0.0
     fuel0 = fuel
+    burning = 0   # engines burning in the previous command
 
     def result(outcome, **extra):
         out = dict(outcome=outcome, t=t, alt_m=r - R, downrange_km=th * R / 1e3, v_r=vr,
@@ -141,7 +146,8 @@ def fly(step, init=None, lat=asc.HOME_LAT, az=90.0, elev=asc.HOME_ELEV, v_rot=No
                  "atm_pressure_pa": p_amb, "heat_flux_wm2": q_dot, "convective_heat_wm2": q_dot,
                  "radiative_heat_wm2": 0.0, "g_load": g_now, "mass_t": m / 1000.0, "stage_idx": 0,
                  "stage_fuel_t": fuel, "engine_count": n_eng, "single_engine_thrust_kn": S1["f_eng"],
-                 "min_throttle": 0.32, "max_thrust_kn": f_max_kn, "isp_eff_s": S1["isp_vac"] * eta,
+                 "min_throttle": 0.32,
+                 "max_thrust_kn": f_max_kn if thrust_telem == "all" else f_max_kn * burning / n_eng, "isp_eff_s": S1["isp_vac"] * eta,
                  "nozzle_eps": S1["eps"], "fairing_attached": False, "max_touchdown_speed_ms": MAX_TOUCHDOWN}
         try:
             cmd = step(telem, mem)
@@ -154,6 +160,7 @@ def fly(step, init=None, lat=asc.HOME_LAT, az=90.0, elev=asc.HOME_ELEV, v_rot=No
         thr = 0.0 if thr < 0.01 else max(0.32, min(1.0, thr))
         engines = int(cmd.get("active_engines", n_eng))
         pitch = math.radians(float(cmd.get("pitch_deg", 90.0)))  # omitted = +90 (radial up), NOT retrograde
+        burning = engines if thr > 0.0 else 0
 
         f_n = f_max_kn * 1000.0 * thr * (engines / n_eng) if fuel > 0.0 else 0.0
         mdot = f_n / (S1["isp_vac"] * eta * G0) / 1000.0  # t/s
@@ -214,9 +221,11 @@ ASCENT_STARTS = (("ascent_v3.py", -20.0, 0.0, True), ("ascent_v3.py", -20.0, 12.
                  ("ascent_v3.py", 30.0, 12.5, True), ("ascent_v3.py", 90.0, 12.5, True),
                  ("ascent_v2.py", -20.0, 0.0, False), ("ascent_v2.py", -20.0, 13.5, False))
 AREA_MODES = ("design", "fuel")
-# (label, area_mode, drag scale)
-DRAG_CASES = (("area=design", "design", 1.0), ("area=design drag x0.8", "design", 0.8),
-              ("area=design drag x1.2", "design", 1.2), ("area=fuel", "fuel", 1.0))
+# (label, area_mode, drag scale, thrust_telem). "thrust=active" = max_thrust_kn reports only the burning engines.
+DRAG_CASES = (("area=design", "design", 1.0, "all"), ("area=design drag x0.8", "design", 0.8, "all"),
+              ("area=design drag x1.2", "design", 1.2, "all"), ("area=design thrust=active", "design", 1.0, "active"),
+              ("area=fuel", "fuel", 1.0, "all"), ("area=fuel drag x0.8", "fuel", 0.8, "all"),
+              ("area=fuel thrust=active", "fuel", 1.0, "active"))
 
 
 def sweep(script, seeds=50, loader=None):
@@ -240,9 +249,9 @@ def sweep(script, seeds=50, loader=None):
             starts.append((f"{name[:-3]} az={az:g} payload={payload:g}t", az, seps, gate_fuel))
     cells = []
     for name, az, inits, gate_fuel in starts:
-        for label, mode, cd_scale in DRAG_CASES:
-            runs = [fly(loader(script), init=init, az=az, seed=sd, area_mode=mode, cd_scale=cd_scale)
-                    for sd, init in enumerate(inits)]
+        for label, mode, cd_scale, thrust_telem in DRAG_CASES:
+            runs = [fly(loader(script), init=init, az=az, seed=sd, area_mode=mode, cd_scale=cd_scale,
+                        thrust_telem=thrust_telem) for sd, init in enumerate(inits)]
             outcomes = {}
             for res in runs:
                 outcomes[res["outcome"]] = outcomes.get(res["outcome"], 0) + 1
