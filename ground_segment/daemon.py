@@ -43,15 +43,15 @@ class Intent:
 
 # ---------------------------------------------------------------- governor (directives table)
 
-# Action kinds the daemon may run on the strategist's say-so: no cash spent or committed, reversible.
-# Anything else (including kinds added to the game later) needs a person to set status='approved'.
+# Action kinds the daemon may run on the strategist's say-so: they cost nothing, commit nothing and give
+# nothing away. Everything else needs a person to set status='approved'. That includes sells, sell orders,
+# tariffs, listings and set_policy (a bad price or a power beam aimed at a rival is not reversible), and
+# any kind added to the game later.
 FREE_KINDS = {
     "upload_flight_software", "bind_flight_software", "delete_flight_software",
     "upload_site_autonomy", "bind_site_autonomy", "delete_site_autonomy",
     "register_blueprint", "design_parametric_vehicle", "delete_blueprint",
-    "set_policy",
     "cancel_listing", "cancel_market_order", "cancel_p2p_proposal", "cancel_queued_command",
-    "set_utility_tariff", "set_earth_pad_tariff", "publish_service_listing",
 }
 
 
@@ -62,14 +62,7 @@ class Verdict:
 
 
 def _is_free(action: dict) -> bool:
-    kind = action.get("kind")
-    if kind == "spot_trade":
-        return isinstance(action.get("delta_tonnes"), (int, float)) and action["delta_tonnes"] < 0
-    if kind == "post_market_order":
-        return action.get("side") == "sell"
-    if kind in ("transfer_propellant", "transfer_power"):
-        return action.get("to_company_id") is None  # within our own fleet
-    return kind in FREE_KINDS
+    return action.get("kind") in FREE_KINDS
 
 
 def parse_actions(directive: dict) -> list | None:

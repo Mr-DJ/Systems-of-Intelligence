@@ -24,6 +24,7 @@ SPEC = {
                                       "launch_azimuth_deg": "f64 (REQUIRED for Earth surface launches)",
                                       "weather_override": "bool? (default false)",
                                       "transfer_mode": "hohmann|lambert|fast_burn|low_energy?"}},
+        "cancel_market_order": {"required": ["order_id"], "fields": {"order_id": "string"}},
     },
     "enums": {"commodities": ["lox", "lch4", "lh2"]},
 }

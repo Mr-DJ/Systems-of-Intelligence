@@ -2,6 +2,7 @@ import json
 
 from ground_segment import daemon, dispatcher
 
+FREE = {"kind": "cancel_market_order", "order_id": "ord-1"}
 SELL = {"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": -5.0}
 BUY = {"kind": "spot_trade", "node_id": "earth", "commodity": "lox", "delta_tonnes": 10.0}
 REFUEL = {"kind": "refuel_assembly", "assembly_id": "asm-1", "lox_tonnes": 5.0}
@@ -22,8 +23,8 @@ def test_governor_rejects_actions_that_are_not_a_json_list(spec):
 
 def test_governor_rejects_empty_oversized_or_invalid_batches(spec):
     assert daemon.govern(row([]), RICH, spec).decision == "reject"
-    assert daemon.govern(row([SELL] * 65), RICH, spec).decision == "reject"
-    bad = daemon.govern(row([{**SELL, "surprise": 1}]), RICH, spec)
+    assert daemon.govern(row([FREE] * 65), RICH, spec).decision == "reject"
+    bad = daemon.govern(row([{**FREE, "surprise": 1}]), RICH, spec)
     assert bad.decision == "reject" and "unknown field" in bad.reason
 
 
@@ -33,11 +34,11 @@ def test_governor_rejects_a_weather_override_launch(spec):
 
 
 def test_governor_approves_free_actions_on_its_own(spec):
-    assert daemon.govern(row([SELL]), RICH, spec).decision == "approve"
+    assert daemon.govern(row([FREE]), RICH, spec).decision == "approve"
 
 
 def test_governor_sends_anything_that_spends_money_to_a_person(spec):
-    for actions in ([BUY], [LAUNCH], [REFUEL], [SELL, REFUEL]):
+    for actions in ([BUY], [SELL], [LAUNCH], [REFUEL], [FREE, REFUEL]):
         verdict = daemon.govern(row(actions), RICH, spec)
         assert verdict.decision == "needs_human" and "person must approve" in verdict.reason
 
@@ -63,7 +64,7 @@ def governor_log(db):
 
 
 def test_a_free_directive_is_approved_and_recorded_under_a_key_from_its_creation_tick(db, spec):
-    d = propose(db, [SELL], created_tick=5)
+    d = propose(db, [FREE], created_tick=5)
     keys = daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), RICH, armed=True)
     assert keys == [f"directive-{d}:run:5"]
     assert status(db, d) == "executing"
@@ -81,7 +82,7 @@ def test_a_paid_directive_waits_for_a_person_and_is_logged_only_once(db, spec):
 
 
 def test_an_invalid_directive_is_rejected_with_its_reason(db, spec):
-    d = propose(db, [{**SELL, "surprise": 1}])
+    d = propose(db, [{**FREE, "surprise": 1}])
     daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), RICH, armed=True)
     assert status(db, d) == "rejected"
     assert "unknown field" in db.execute("SELECT verdict FROM directives").fetchone()[0]
@@ -104,7 +105,7 @@ def test_a_human_approved_launch_is_held_for_cash_and_weather_then_sent(db, spec
 
 
 def run_to_receipt(db, spec, stream, ok):
-    d = propose(db, [SELL])
+    d = propose(db, [FREE])
     policy = daemon.DirectivePolicy(spec)
     daemon.tick_once(db, spec, policy, RICH, armed=True)
     dispatcher.mark_sent(db, dispatcher.next_to_send(db)["key"], 200, {"queued": 1})
@@ -127,7 +128,7 @@ def test_a_failed_directive_keeps_the_reason_and_is_never_resent(db, spec, strea
 
 
 def test_a_receipt_timeout_fails_the_directive(db, spec, stream):
-    d = propose(db, [SELL])
+    d = propose(db, [FREE])
     policy = daemon.DirectivePolicy(spec)
     stream.pulse(10)
     daemon.tick_once(db, spec, policy, RICH, armed=True)
@@ -137,14 +138,14 @@ def test_a_receipt_timeout_fails_the_directive(db, spec, stream):
 
 
 def test_after_a_restart_an_executing_directive_is_not_recorded_twice(db, spec):
-    d = propose(db, [SELL])
+    d = propose(db, [FREE])
     daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), RICH, armed=True)
     assert daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), {**RICH, "tick": 30}, armed=True) == []
     assert [k[0] for k in db.execute("SELECT idempotency_key FROM actions_sent")] == [f"directive-{d}:run:5"]
 
 
 def test_a_directive_marked_executing_but_never_recorded_is_recorded_after_a_restart(db, spec):
-    d = propose(db, [SELL])
+    d = propose(db, [FREE])
     daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), RICH, armed=False)  # dry run: nothing recorded
     assert status(db, d) == "executing"
     keys = daemon.tick_once(db, spec, daemon.DirectivePolicy(spec), {**RICH, "tick": 30}, armed=True)
@@ -153,7 +154,7 @@ def test_a_directive_marked_executing_but_never_recorded_is_recorded_after_a_res
 
 def test_the_default_policy_runs_directives_and_ignores_them_in_missions(db, spec, stream):
     policy = daemon.Policies(daemon.MissionPolicy(), daemon.DirectivePolicy(spec))
-    d = propose(db, [SELL])
+    d = propose(db, [FREE])
     daemon.tick_once(db, spec, policy, RICH, armed=True)
     dispatcher.mark_sent(db, dispatcher.next_to_send(db)["key"], 200, {"queued": 1})
     stream.receipt(11)
@@ -181,9 +182,9 @@ def test_a_directive_that_never_reached_the_outbox_is_checked_again_before_it_is
 
 
 def test_new_decisions_wait_while_a_batch_is_unresolved(db, spec):
-    first, second = propose(db, [SELL]), propose(db, [SELL], created_tick=6)
+    first, second = propose(db, [FREE]), propose(db, [FREE], created_tick=6)
     policy = daemon.DirectivePolicy(spec)
     assert len(daemon.tick_once(db, spec, policy, RICH, armed=True)) == 2
-    third = propose(db, [SELL], created_tick=7)
+    third = propose(db, [FREE], created_tick=7)
     assert daemon.tick_once(db, spec, policy, {**RICH, "tick": 11}, armed=True) == []
     assert status(db, third) == "pending"
