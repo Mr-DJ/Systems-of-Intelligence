@@ -557,3 +557,31 @@ def test_the_bind_is_skipped_when_the_window_is_open_or_about_to_open(tick):
 def test_no_bind_is_sent_without_a_craft_program():
     m = mission("AT_STOPOVER", destination_node="sso_polar", onward={**ONWARD, "depart_tick": 2787}, approved=["onward"])
     assert next_step(m, snap(2700)) is None
+
+
+def test_the_bind_addresses_the_same_assembly_as_the_onward_burn():
+    m = mission("AT_STOPOVER", destination_node="sso_polar", approved=["onward"], craft_program="edge-1",
+                onward={**ONWARD, "depart_tick": 2787, "assembly_id": "asm-2"})
+    assert next_step(m, snap(2700)).actions[0]["assembly_id"] == "asm-2"
+    assert next_step(on_batch(m, "bind-craft", "done"), snap(2787)).actions[0]["assembly_id"] == "asm-2"
+
+
+def _fly_the_wait(db, stream, wait):
+    """Armed loop from arrival at tick 1000 to past the window, with no receipt ever arriving."""
+    ms.save(db, mission("AT_STOPOVER", destination_node="sso_polar", approved=["onward"], craft_program="edge-1",
+                        stopover_tick=1000, onward={**ONWARD, "depart_tick": 1000 + wait}))
+    ground = Ground(db, stream, dispatcher.load_spec())
+    for tick in range(1000, 1000 + wait + 3):
+        ground.tick(tick, assemblies=[asm("sso_polar")])
+    return sent(db, "SELECT step, http_status FROM actions_sent ORDER BY rowid")
+
+
+@pytest.mark.parametrize("wait", [3, 5, 10, ms.BIND_AT_STOPOVER_MIN_WAIT - 1])
+def test_a_short_wait_skips_the_bind_so_an_unanswered_one_cannot_block_the_burn(db, stream, wait):
+    assert _fly_the_wait(db, stream, wait) == [("onward", 200)]
+
+
+@pytest.mark.parametrize("wait", [ms.BIND_AT_STOPOVER_MIN_WAIT, 40])
+def test_a_bind_that_is_never_answered_still_lets_the_burn_go_at_the_window(db, stream, wait):
+    assert _fly_the_wait(db, stream, wait) == [("bind-craft", 200), ("onward", 200)]
+    assert ms.load(db, "m1").state == "AT_STOPOVER" and ms.load(db, "m1").data["craft_bind"] == "timeout"

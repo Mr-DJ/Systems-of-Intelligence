@@ -26,7 +26,7 @@ Mission data (JSON):
   onward      {"destination_node", "tof_hours", "transfer_mode"?, "assembly_id"?, "depart_tick"?}
               second leg: `destination_node` above is then a stopover, and this transfer is sent from it.
               craft_program (edge id, optional): bound to the craft at the stopover when the wait for
-              depart_tick is 3 ticks or more, so it keeps cool and dodges debris while it waits.
+              depart_tick is 28 ticks or more, so it keeps cool and dodges debris while it waits.
               `assembly_id`: the craft's id after staging, followed from the burn on. `depart_tick`:
               the burn is not sent before this tick. The launch then also waits for the "onward" approval, unless stopover_wait_ok is true
   deploy_kit, deploy_label, site_program                      unpack a kit at the final node, then bind autonomy
@@ -47,12 +47,14 @@ import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .dispatcher import MAX_SPOT_TRADE_T, Resolved
+from .dispatcher import MAX_SPOT_TRADE_T, QUARANTINE_TICKS, RECEIPT_TIMEOUT_TICKS, Resolved
 
 ROOT = Path(__file__).resolve().parent.parent
 CASH_FLOOR = 500_000.0
 MISSING_ASSEMBLY_TICKS = 40
-BIND_AT_STOPOVER_MIN_WAIT = 3  # ticks before depart_tick below which the bind is skipped, so it cannot delay the burn
+# The bind is tried only when the window is this far away: an unanswered bind times out and then
+# quarantines the outbox, and all of that must be over before the onward burn is due.
+BIND_AT_STOPOVER_MIN_WAIT = RECEIPT_TIMEOUT_TICKS + QUARANTINE_TICKS + 4
 STOPOVER_MISSING_TICKS = 5  # a craft gone from telemetry at the stopover was most likely destroyed there
 PAID_STEPS = ("fuel", "launch", "onward")
 ACTIVE = ("PLANNED", "FUELED", "AWAITING_WEATHER", "LAUNCHED", "IN_TRANSIT", "AT_STOPOVER", "ARRIVED")
@@ -144,7 +146,9 @@ def next_step(m: Mission, snapshot: dict) -> Step | None:
         # #41). If the window is still some ticks away, bind one to the craft first. It is a free action.
         wait = d["onward"].get("depart_tick", 0) - snapshot.get("tick", 0)
         if d.get("craft_program") and not d.get("craft_bind") and wait >= BIND_AT_STOPOVER_MIN_WAIT:
-            return Step("bind-craft", [{"kind": "bind_site_autonomy", "assembly_id": d["assembly_id"],
+            # the same id the onward burn will address
+            return Step("bind-craft", [{"kind": "bind_site_autonomy",
+                                        "assembly_id": d["onward"].get("assembly_id") or d["assembly_id"],
                                         "program_id": d["craft_program"]}])
         # depart_tick: the transfer window Dev 4's solver found; the server solves its own Lambert at the
         # tick the burn executes, so it is not sent early.
