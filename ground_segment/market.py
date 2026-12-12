@@ -7,6 +7,7 @@ marked ASSUMPTION so it can be checked against live receipts.
 
     python -m ground_segment.market            # money-plan report on fresh public data
     python -m ground_segment.market plan-a     # Plan A vs Lifter-4 vs hold, in NEV (issue #54)
+    python -m ground_segment.market plan-beam  # PowerSat design chooser + beamed-energy NEV case vs hold
 """
 from __future__ import annotations
 
@@ -528,6 +529,109 @@ def launch_plan_case(*, now_tick: int, arrival_tick: int, vehicle_build_usd: flo
                           "breakeven_p_success": end["breakeven_p"]}}
 
 
+# --------------------------------------------------------------------------- PowerSat design chooser
+T_BUS_MIN_K, T_BUS_MAX_K = 218.0, 395.0   # bus damage below / above (docs troubleshooting; doc_physics s5 line is garbled)
+T_HOLD_MAX_K = 335.0                      # FDIR cookbook hold band 245..335 K; ASSUMPTION: a design must sit at or below it
+T_SINK_HIGH_ORBIT_K = 212.0               # doc_physics: T_sink 165..212 K at MEO/GEO/Halo/SEL-1 (worst case)
+BATTERY_ROUNDTRIP = 0.92                  # catalog processes.physics.battery_roundtrip_efficiency
+POWER_BEAM_EFFICIENCY = 0.82              # catalog processes.physics.power_beam_efficiency (the docs never apply it)
+ORBIT_A_PERIOD = {"geo_ring": (42_164.0, 23.934), "meo_ring": (26_578.0, 11.967)}   # catalog orbital_elements
+SUNLIT_DUTY_MIN = {"geo_ring": 0.96, "meo_ring": 0.86}   # doc_physics: GEO ~0.96..0.995, MEO ~0.86
+EARTH_R_KM = 6371.0
+# Receipts we hold for parametric PowerSats (stream DB, ticks 1051 and 1190): 1 transmitter (420 kW solar, no
+# radiator, bp-37646, dry 7.0 t) was "Earth/Orbital"; 2 transmitters (840 kW, bp-37508, dry 10.8 t) "VACUUM-SHIPYARD
+# ONLY". The docs never say how solar or radiator area is derived from a module list, so anything between is unknown.
+SOLAR_KW_KNOWN_EARTH, SOLAR_KW_KNOWN_VACUUM = 420.0, 840.0
+VACUUM_ONLY_KINDS = {"frame_shipyard", "nuclear_core", "ntp_thruster", "ion_thruster"}   # doc_actions module list
+
+
+def longest_eclipse_h(node: str, a_km: float | None = None, period_h: float | None = None,
+                      duty_min: float | None = None) -> float:
+    """Longest time without sun the battery must cover: the larger of the geometric shadow of a circular orbit
+    (2 asin(R/a) / 2pi x period, sun in the orbit plane) and the dark share of one tick at the docs' lowest duty,
+    (1 - duty) x 8.64 h. ASSUMPTION: the server's per-tick averaging can't give a longer dark spell than these."""
+    a0, p0 = ORBIT_A_PERIOD.get(node, (None, None))
+    a_km, period_h = a_km or a0, period_h or p0
+    duty = duty_min if duty_min is not None else SUNLIT_DUTY_MIN.get(node, sunlit_duty(node))
+    geom = (2.0 * math.asin(EARTH_R_KM / a_km) / (2.0 * math.pi) * period_h) if a_km and period_h else 0.0
+    return max(geom, (1.0 - duty) * SIM_HOURS_PER_TICK)
+
+
+def powersat_design(modules: dict[str, int], catalog_modules: list[dict], node: str, *,
+                    manufacturing_mult: float = 1.0, T_sink: float = T_SINK_HIGH_ORBIT_K,
+                    transmitter_powers_bus: bool = False, eclipse_h: float | None = None) -> dict:
+    """Budgets for one power-beaming module list ({"frame_orbital": 1, "solar_power_transmitter": 1, ...}).
+
+    Beamed MWh/tick follows doc_physics s5 exactly: transmitter rating x 8.64 h x orbital coupling x sunlit duty.
+    The docs apply neither `power_beam_efficiency` (0.82) nor the module's own 12 kW draw to it, so
+    `beamed_mwh_low` (x 0.82) is reported only as the downside. Because the rule beams the full rating,
+    by default (`transmitter_powers_bus=False`) the bus (frame, transmitter and radiator draws) must be powered by
+    solar_array modules; with True the bus takes its share of the transmitter's output and the beam shrinks by it.
+    Thermal: bus equilibrium (radiators incl. the frame's and transmitter's own rejection, MLI ignored) must sit in
+    218..335 K. Eclipse: bus draw x longest_eclipse_h / 0.92 round trip, against installed storage_kwh."""
+    spec = {m["kind"]: m for m in catalog_modules}
+    duty = sunlit_duty(node)
+    coupling = BEAM_COUPLING.get(node, 0.62 if node.startswith("leo") else 0.0)
+    tot = {k: sum(n * float(spec[kind].get(k) or 0.0) for kind, n in modules.items())
+           for k in ("mass_t", "import_cost", "power_draw_kw", "heat_gen_kw", "heat_reject_kw", "storage_kwh")}
+    tx_kw = modules.get("solar_power_transmitter", 0) * float(spec["solar_power_transmitter"]["power_gen_kw"])
+    array_kw = sum(n * float(spec[kind].get("power_gen_kw") or 0.0) for kind, n in modules.items()
+                   if kind != "solar_power_transmitter")
+    draw = tot["power_draw_kw"]
+    bus_gen = array_kw * duty + (tx_kw * duty if transmitter_powers_bus else 0.0)
+    beam_kw = tx_kw * duty - (max(0.0, draw - array_kw * duty) if transmitter_powers_bus else 0.0)
+    beamed = max(0.0, beam_kw) / 1000.0 * SIM_HOURS_PER_TICK * coupling
+    T_eq = bus_equilibrium_k(tot["heat_gen_kw"], tot["heat_reject_kw"], T_sink)
+    ecl_h = longest_eclipse_h(node) if eclipse_h is None else eclipse_h
+    need_kwh = draw * ecl_h / BATTERY_ROUNDTRIP
+    solar_kw = tx_kw + array_kw
+    if any(k in VACUUM_ONLY_KINDS for k in modules) or solar_kw >= SOLAR_KW_KNOWN_VACUUM:
+        vac = "yes"
+    elif solar_kw <= SOLAR_KW_KNOWN_EARTH and not modules.get("radiator"):
+        vac = "no"
+    else:
+        vac = "unknown"
+    power_ok, eclipse_ok = bus_gen >= draw, tot["storage_kwh"] >= need_kwh
+    thermal_ok = T_BUS_MIN_K <= T_eq <= T_HOLD_MAX_K
+    return {"node": node, "modules": dict(modules), "mass_t": tot["mass_t"],
+            "build_cost_usd": tot["import_cost"] * manufacturing_mult,
+            "avg_gen_kw": bus_gen, "draw_kw": draw, "heat_kw": tot["heat_gen_kw"],
+            "rated_reject_kw": tot["heat_reject_kw"], "T_bus_eq_k": T_eq, "T_sink_k": T_sink,
+            "eclipse_h": ecl_h, "eclipse_need_kwh": need_kwh, "storage_kwh": tot["storage_kwh"],
+            "beamed_mwh": beamed, "beamed_mwh_low": beamed * POWER_BEAM_EFFICIENCY,
+            "solar_kw": solar_kw, "vacuum_only": vac,
+            "power_ok": power_ok, "thermal_ok": thermal_ok, "eclipse_ok": eclipse_ok,
+            "closes": power_ok and thermal_ok and eclipse_ok and vac != "yes" and beamed > 0}
+
+
+def powersat_designs(catalog_modules: list[dict], node: str, *, max_radiators: int = 2, max_batteries: int = 1,
+                     max_arrays: int = 2, **kw) -> list[dict]:
+    """Every 1-transmitter frame_orbital design with 0..max radiators, battery banks and extra solar arrays,
+    lightest first (ties: cheaper first)."""
+    out = []
+    for r in range(max_radiators + 1):
+        for b in range(max_batteries + 1):
+            for s in range(max_arrays + 1):
+                mods = {"frame_orbital": 1, "solar_power_transmitter": 1}
+                mods.update({k: n for k, n in (("solar_array", s), ("radiator", r), ("battery_bank", b)) if n})
+                out.append(powersat_design(mods, catalog_modules, node, **kw))
+    return sorted(out, key=lambda d: (d["mass_t"], d["build_cost_usd"]))
+
+
+def choose_powersat(catalog_modules: list[dict], node: str, **kw) -> dict | None:
+    """Lightest design that closes power, thermal and eclipse and is not known to be vacuum-shipyard only."""
+    return next((d for d in powersat_designs(catalog_modules, node, **kw) if d["closes"]), None)
+
+
+def register_blueprint_action(design: dict, name: str) -> dict:
+    """The `register_blueprint` action for a design (doc_actions s4.1 / schema: kind, name, frame, modules).
+    The frame goes in `frame` only; modules repeat a kind once per unit. For a human to send: nothing here sends."""
+    frame = next(k for k in design["modules"] if k.startswith("frame_"))
+    mods = [k for k in ("solar_power_transmitter", "solar_array", "radiator", "battery_bank")
+            for _ in range(design["modules"].get(k, 0))]
+    return {"kind": "register_blueprint", "name": name, "frame": frame, "modules": mods}
+
+
 # --------------------------------------------------------------------------- report
 def sectors_of(macro: dict) -> dict:
     return macro.get("sectors") or macro["macro_economy"]["sectors"]
@@ -690,6 +794,152 @@ def _plan_a_main(argv: list[str]) -> None:
           " no pad/dish peering revenue")
 
 
+# Inputs from BRIEF v3 (team measurements, tick ~3080), not from the rules: Dev 2's local sim of Heavy-3S delta-v
+# left in a ~165x230 km orbit by payload mass, the raise to sso_polar, and the best 1-tick Lambert transfer from
+# sso_polar (PR #73; meo_ring quoted as 4.97..5.2, the upper end is used).
+H3S_DV_LEFT_KMS = [(6.8, 6.33), (8.0, 6.05), (9.8, 5.64), (11.95, 5.20)]
+H3S_RAISE_TO_SSO_KMS = 0.33
+TRANSFER_FROM_SSO_KMS = {"geo_ring": 6.00, "meo_ring": 5.20}
+
+
+def h3s_dv_at_sso(payload_t: float) -> float:
+    """Heavy-3S delta-v left at sso_polar for a payload (linear between Dev 2's points, flat-extrapolated slope)."""
+    pts = H3S_DV_LEFT_KMS
+    lo, hi = (pts[0], pts[1]) if payload_t <= pts[1][0] else next(
+        ((a, b) for a, b in zip(pts, pts[1:]) if payload_t <= b[0]), (pts[-2], pts[-1]))
+    dv = lo[1] + (hi[1] - lo[1]) * (payload_t - lo[0]) / (hi[0] - lo[0])
+    return dv - H3S_RAISE_TO_SSO_KMS
+
+
+def _plan_beam_main(argv: list[str]) -> None:
+    """`python -m ground_segment.market plan-beam`: choose a PowerSat for geo_ring and meo_ring, then its NEV case
+    (Heavy-3S, new PowerSat) against holding, on the live free catalog and macro. Sends nothing."""
+    import argparse
+    import json
+
+    import httpx
+
+    ap = argparse.ArgumentParser(prog="python -m ground_segment.market plan-beam",
+                                 description="PowerSat design + NEV case vs hold (free GETs only, $0).")
+    ap.add_argument("--base-url", default="https://space-race.durableintel.com")
+    ap.add_argument("--hold-nev", type=float, default=3_027_367.0,
+                    help="our NEV if we hold (ASSUMPTION: last known row, issue #54)")
+    ap.add_argument("--spaceport", default="earth_andoya")
+    ap.add_argument("--vehicle-cost", type=float, default=391_935.0, help="Heavy-3S build cost (bp-38505 receipt)")
+    ap.add_argument("--no-insurance", action="store_true")
+    ap.add_argument("--stand-flight-runs", type=int, default=2, help="ASSUMPTION: 2 flight stand runs")
+    ap.add_argument("--stand-autonomy-runs", type=int, default=1, help="ASSUMPTION: 1 autonomy stand run")
+    ap.add_argument("--extra-cost", type=float, default=0.0, help="pad rental or a new pad, USD (default 0)")
+    ap.add_argument("--transmitter-powers-bus", action="store_true",
+                    help="let the bus draw from the transmitter's output (beam shrinks; no solar_array needed)")
+    ap.add_argument("--supply-slope", type=float, default=0.0, help="rival beamed supply growth, MWh/tick per tick")
+    ap.add_argument("--stopover-ticks", type=int, default=2)
+    ap.add_argument("--sso-hazard", type=float, default=HAZARD_AT_100PCT)
+    a = ap.parse_args(argv)
+
+    cat = httpx.get(f"{a.base_url}/v1/catalog", timeout=30).json()
+    macro = httpx.get(f"{a.base_url}/v1/market/macro", timeout=30).json()
+    tick = int(cat["tick"])
+    s = sectors_of(macro)["beamed_energy"]
+    mods = cat["modules"]
+    sp = {p["id"]: p for p in cat["earth_spaceports"]}[a.spaceport]
+    mult = float(sp.get("manufacturing_cost_mult") or 1.0)
+    nodes = {n["id"]: n for n in cat.get("nodes", [])}
+    risk = node_collision_risk(cat)
+    econ = (cat.get("economy") or {}).get("company") or {}
+    stand = a.stand_flight_runs * float(econ.get("hitl_flight_fee_usd", 2000.0)) \
+        + a.stand_autonomy_runs * float(econ.get("hitl_autonomy_fee_usd", 750.0))
+    fill = load_fill_cost(hub_mid_prices(cat, a.spaceport), HEAVY3S_LOAD_T)
+    print(f"live tick {tick}; beamed_energy world {s['tick_world_supply']:.1f} MWh / cap {s['demand_capacity']:.1f},"
+          f" clears ${s['clearing_price_usd']:,.0f}/MWh; {a.spaceport} manufacturing_cost_mult {mult:.2f};"
+          f" collision risk geo_ring {risk.get('geo_ring', 0.0):.1f}%, meo_ring {risk.get('meo_ring', 0.0):.1f}%")
+
+    chosen = {}
+    for node in ("geo_ring", "meo_ring"):
+        nd = nodes.get(node, {})
+        T_sink = T_SINK_HIGH_ORBIT_K
+        el = nd.get("orbital_elements") or {}
+        ecl = longest_eclipse_h(node, el.get("a"), el.get("period_hours"))
+        designs = powersat_designs(mods, node, manufacturing_mult=mult, T_sink=T_sink,
+                                   transmitter_powers_bus=a.transmitter_powers_bus, eclipse_h=ecl)
+        print(f"\nPOWERSAT DESIGNS @ {node} (1 transmitter on frame_orbital; T_sink {T_sink:.0f} K, longest eclipse"
+              f" {ecl:.2f} h, coupling {BEAM_COUPLING.get(node)}, sunlit {sunlit_duty(node):.2f}), lightest first:")
+        print(f"  {'+arrays':>7} {'+rad':>4} {'+batt':>5} | {'mass t':>6} {'build $':>8} | {'gen kW':>6} {'draw':>5}"
+              f" | {'T_eq K':>6} | {'need kWh':>8} {'have':>5} | {'MWh/tick':>8} {'(x0.82)':>7} | {'vacuum?':>7}"
+              f" {'dv@sso':>6} | closes")
+        for d in designs:
+            m = d["modules"]
+            print(f"  {m.get('solar_array', 0):7d} {m.get('radiator', 0):4d} {m.get('battery_bank', 0):5d} |"
+                  f" {d['mass_t']:6.2f} {d['build_cost_usd']:8,.0f} | {d['avg_gen_kw']:6.1f} {d['draw_kw']:5.1f} |"
+                  f" {d['T_bus_eq_k']:6.1f} | {d['eclipse_need_kwh']:8.1f} {d['storage_kwh']:5.0f} |"
+                  f" {d['beamed_mwh']:8.3f} {d['beamed_mwh_low']:7.3f} | {d['vacuum_only']:>7} "
+                  f"{h3s_dv_at_sso(d['mass_t']):6.2f} | {'YES' if d['closes'] else 'no'}"
+                  f"{'' if d['power_ok'] else ' power'}{'' if d['thermal_ok'] else ' thermal'}"
+                  f"{'' if d['eclipse_ok'] else ' eclipse'}")
+        c = next((d for d in designs if d["closes"]), None)
+        chosen[node] = c
+        if c is None:
+            print("  no design closes every budget")
+            continue
+        need = TRANSFER_FROM_SSO_KMS[node]
+        dv = h3s_dv_at_sso(c["mass_t"])
+        rev = asset_case(node, "beamed_energy", c["beamed_mwh"], c["build_cost_usd"], tick, s["tick_world_supply"],
+                         cap=s["demand_capacity"], base=s["base_price_usd"])
+        print(f"  CHOSEN @ {node}: {c['modules']} {c['mass_t']:.2f} t, ${c['build_cost_usd']:,.0f},"
+              f" {c['beamed_mwh']:.3f} MWh/tick -> ${rev['revenue_per_tick']:,.0f}/tick at today's market"
+              f" (price after our supply ${rev['price']:,.0f}); vacuum-only: {c['vacuum_only']}")
+        print(f"  Heavy-3S reach: {dv:.2f} km/s left at sso_polar vs {need:.2f} needed -> "
+              + ("REACHES" if dv >= need else f"SHORT by {need - dv:.2f} km/s (cannot reach {node})"))
+        print("  register_blueprint (for a human to send; this tool sends nothing):")
+        print("   ", json.dumps(register_blueprint_action(c, f"PowerSat-{node.split('_')[0].upper()}-1")))
+
+    hold = a.hold_nev
+    for node, c in chosen.items():
+        if c is None:
+            continue
+        kw = dict(now_tick=tick, vehicle_build_usd=a.vehicle_cost, propellant_usd=fill,
+                  payload_build_usd=c["build_cost_usd"], payload_owned=False, output_per_tick=c["beamed_mwh"],
+                  sector="beamed_energy", world_supply=s["tick_world_supply"], cap_now=s["demand_capacity"],
+                  base_price=s["base_price_usd"], insured=not a.no_insurance, stand_runs_usd=stand + a.extra_cost,
+                  supply_slope=a.supply_slope, hazard_dest=hazard_from_risk_pct(risk.get(node, 0.0)),
+                  hazard_stopover=a.sso_hazard, stopover_ticks=a.stopover_ticks, score_tick=FINALS_TICK)
+        _plan_table(f"ECONOMICS: Heavy-3S + new PowerSat (${c['build_cost_usd']:,.0f}) -> sso_polar {a.stopover_ticks}"
+                    f" ticks -> {node} (hazard {kw['hazard_dest']:.2e}/tick), score tick {FINALS_TICK}; NEV vs hold",
+                    kw, [3600, 4000, 4500], [0.3, 0.5, 0.7], hold)
+        if node == "geo_ring":
+            base = launch_plan_case(arrival_tick=4000, p_success=0.5, **kw)
+            print(f"\n{node} sensitivity at arrival 4000, p 0.5 (base E[dNEV] ${base['expected_nev_change_usd']:+,.0f},"
+                  f" p_be {_fmt_p(base['breakeven_p_success'])}):")
+            pct = min(risk.get(node, 0.0), 99.9)
+            cases = [("beam x power_beam_efficiency 0.82", dict(output_per_tick=c["beamed_mwh_low"])),
+                     ("hazard read as % lost per 100 ticks", dict(
+                         hazard_dest=-math.log(1.0 - pct / 100.0) / RISK_HORIZON_TICKS)),
+                     ("rival beamed supply +0.02 MWh/tick per tick", dict(supply_slope=0.02)),
+                     ("off-Earth appraisal 0.8 x build cost", dict(offearth_appraisal_usd=0.8 * c["build_cost_usd"])),
+                     ("extra cost +$100k (e.g. a pad)", dict(stand_runs_usd=stand + a.extra_cost + 100_000.0)),
+                     ("no insurance", dict(insured=False))]
+            for name, over in cases:
+                x = launch_plan_case(arrival_tick=4000, p_success=0.5, **dict(kw, **over))
+                print(f"  {name:46s} E[dNEV] ${x['expected_nev_change_usd']:>+10,.0f}  p_be"
+                      f" {_fmt_p(x['breakeven_p_success'])}")
+    print("\nASSUMPTIONS (labelled; not verified by the rules):"
+          "\n  - MWh/tick = 420 kW x 8.64 h x coupling x sunlit duty (doc_physics s5); the docs never apply"
+          " power_beam_efficiency 0.82 or the 12 kW draw to it (x0.82 column is the downside)"
+          f"\n  - bus draw must come from solar_array modules{' (OFF: transmitter powers bus)' if a.transmitter_powers_bus else ''};"
+          " thermal must hold 218..335 K at T_sink 212 K, steady state, MLI and eclipse transients ignored"
+          "\n  - longest eclipse = max(geometric shadow, (1 - lowest documented duty) x 8.64 h); battery round trip 0.92"
+          "\n  - vacuum-only: docs don't say how solar/radiator area is derived for a module list; 'unknown' = between"
+          " our receipts (1 transmitter Earth/Orbital, 2 transmitters vacuum-only); register first and read the receipt"
+          f"\n  - build cost = catalog import_cost x {mult:.2f} (our 1-tx parametric receipt said $91,300 vs $96,900 here)"
+          "\n  - Heavy-3S reach from Dev 2's sim and PR #73 transfers (BRIEF v3), not re-derived here"
+          f"\n  - hazard per tick = collision_risk_pct/100 x {HAZARD_AT_100PCT:.5f} (PR #71 convention); stopover"
+          f" sso_polar {a.stopover_ticks} ticks at {a.sso_hazard:.5f}/tick"
+          f"\n  - finals at tick {FINALS_TICK}; hold NEV ${hold:,.0f}; p_success is an input; insurance covers the"
+          " vehicle only, on a launch RUD; PowerSat appraised at 1.10 x build cost off-Earth, wreck 0.05x"
+          f"\n  - stand runs ${stand:,.0f} + extra cost ${a.extra_cost:,.0f}; rival supply slope {a.supply_slope:+.3f};"
+          " demand capacity follows q_cap()")
+
+
 def _main(argv: list[str] | None = None) -> None:
     import argparse
     import sys
@@ -699,6 +949,8 @@ def _main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "plan-a":
         return _plan_a_main(argv[1:])
+    if argv and argv[0] == "plan-beam":
+        return _plan_beam_main(argv[1:])
     ap = argparse.ArgumentParser(description="Money-plan report on fresh public data (no token, $0).")
     ap.add_argument("--base-url", default="https://space-race.durableintel.com")
     ap.add_argument("--target", default="leo_equatorial", help="Earth shell for the spaceport ranking")
