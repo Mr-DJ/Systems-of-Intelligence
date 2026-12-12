@@ -135,8 +135,42 @@ For each PR, ask "is there a simpler or cheaper way?" and leave the suggestion a
 
 ## Decisions log
 
-- Money plan: _(Dev 4, by 11:45)_
+- Money plan: **power beaming at `meo_ring`** (proposed; Dev 4 and the team to confirm). Table below.
 - Home spaceport / azimuth: _(Dev 1 / Dev 4, at 10:45)_
+
+### Money plan table
+
+Live free data at tick 1,855–1,908 (12:17–12:19 PM): `/v1/catalog`, `/v1/market/macro`, `/v1/rfps`, `/v1/p2p/listings`, `/v1/leaderboard`, plus our own stream DB. Revenue is from `ground_segment/market.py`. No paid call was made.
+
+**Where we stand:** cash $2.72M, NEV $3.03M, no debt, nothing earning. On the pad at Andøya, already paid for: Lifter-4 and compute kit 4 (about $0.31M of NEV together). The 4:30 PM finals fall at about tick 7,926, so about 6,000 ticks are left (2.5 s per tick). Match end is tick 10,080.
+
+| Option | New cash to set up | Revenue per tick | Ticks to pay back | Can it earn before 4:30? | Verdict |
+|---|---|---|---|---|---|
+| **Hold** (do nothing) | $0 | $0 | n/a | n/a. Cash still leaks $33–41/tick (snapshot fees, #12): about −$0.2M by 4:30 | Baseline: NEV about $2.8M at 4:30 |
+| **Compute**: kit 4 on Lifter-4 to `sso_polar` | $91k (one fuel load) | $1,240 (4.5 PFLOP, 65% in pass, $424) | 73 for the fuel; about 320 counting the $0.31M of hardware put at risk | Yes, within about 50 ticks. But `sso_polar` is at **100% collision risk** (61 t debris). We lost 2 stations and 2 lifters there at ticks 326–350 | **No**, unless the risk falls |
+| **Power beaming, `meo_ring`**, 2 transmitters | $194k PowerSat + $91k fuel + a way to reach MEO (not costed yet) = **$285k plus the ride** | **$2,436** (5.5 MWh at $443) | 117 before the ride; about 195 if the ride costs as much as a new lifter ($189k) | Yes, if a vehicle is qualified. Risk 1.2%. The Mk-I is about 3 km/s short of MEO (#30) | **Recommended** |
+| **Power beaming, `geo_ring`**, 2 transmitters | Same as MEO, with a bigger ride: 6.0 km/s from Andøya, or 3.9 km/s from a new equatorial pad (+$650k, +12 ticks) | $3,130 (7.1 MWh at $440) | About 90 before the ride; about 300 with the new pad | Only with the equatorial pad or a much bigger vehicle. Risk 5.5% | Fallback if MEO is out of reach |
+| **Mining** (`rare_metals`) | Over $1M (estimate): surface or asteroid site, processor, power, return capsule, a vehicle that can leave LEO | $0 until goods land on Earth. Exports pay $58.5k–$105k/t and world supply is 0 | Not within the day | No. Every RFP is closed to new bids (last bid deadline was tick 1,400) | **No** |
+| **Zero-g manufacturing** | Vacuum shipyard core, power, radiators, plus reentry return (not costed) | $52k–$93k margin per batch before launch and return costs | Not within the day | No. Needs `atmospheric_reentry` and a shipyard; the LEO shells are all at 100% risk | **No** |
+| **Transport** (rideshare, pad access) | $91k fuel per launch, plus $189k per lifter until booster landing works | At most $128k per launch (13.5 t at the $9,500/t catalog rate); pad access sells for $900–$4,500 per launch | Never without booster recovery | No buyers in sight: 7 rival pad listings, no haulage RFP, and every LEO destination is at 100% risk | **No** |
+
+**Why power beaming at MEO:**
+- **Room in the market.** `beamed_energy` is 8% full (10 of 123 MWh per tick, $456/MWh). `orbital_compute` is 68% full ($430).
+- **It scales.** 4 transmitters earn about $4.7k per tick and 8 about $9.0k, on our own price impact alone.
+- **It is the only safe shell we can aim for.** `sso_polar`, `leo_return`, `leo_equatorial` and `leo_freeflyer` are all at 100% collision risk. `meo_ring` is at 1.2%.
+- **Delay is the main cost.** Each tick without the 2-transmitter PowerSat is about $2.4k not earned. Earning from tick 4,000 (about 1:45 PM) gives about $9.6M by 4:30 on the model; from tick 6,000 (about 3:10 PM), about $4.7M.
+
+**Treat the revenue figures as upper bounds:**
+- Our two compute stations earned $519k over ticks 9–347, about $1.5k per tick for the pair, against about $2.5k on the same model.
+- `market.py` assumes all 420 kW is beamable. The catalog lists `power_beam_efficiency` 0.82, which would cut beaming revenue by 18% if it applies.
+- Prices fall as other teams add supply. If world supply triples, 2 transmitters earn about $2.2k per tick.
+
+**For context:** 11 teams that never launched sit at $4.16M NEV, so we are about $1.1M below the do-nothing score. Only one team is above it.
+
+**Open before any spend (the ride to MEO):**
+1. Dev 2 / Dev 4: choose the ride. Either a kick stage flown as payload on Lifter-4, or a bigger vehicle from `design_parametric_vehicle`. One unverified idea: a 1-transmitter sat with the catalog ion thruster is about 11.5 t with xenon on paper (9.7 t dry, about 1.8 t xenon for 4.6 km/s at 2,800 s), inside the 12.5 t the stand has flown. Nobody has checked that the blueprint is Earth-buildable or that `launch_transit` accepts a low-thrust transfer.
+2. Register the PowerSat blueprint (free) to confirm it is Earth-buildable and to get the real build cost.
+3. Recompute this table (`python -m ground_segment.market`) just before the first paid step. Prices and debris change every few hundred ticks.
 
 ## Claude Code skills (mattpocock/skills)
 
