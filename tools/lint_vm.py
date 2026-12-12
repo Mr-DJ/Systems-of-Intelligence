@@ -52,6 +52,27 @@ stopping_dist_m t target_alt_m target_orb_vel_ms terrain_slope_deg twr_local
 v_air_ms v_radial_ms v_rel_tangential_ms v_surface_ms v_tangential_ms wind_shear_ms
 """.split())
 
+# step_site(telem, mem) keys from the same live SKILL.md, section 6.3, plus inv_<commodity> and dep_<commodity>.
+LIVE_SITE_KEYS = frozenset("""
+ambient_temp_k anomaly_code auger_glaze_mm auger_motor_amps base_draw_kw battery_cap_kwh
+battery_kwh battery_pct bus_temp_k cell_voltage_v cme_eta_ticks collision_risk_pct
+coolant_loop_cmd cryocooler_kw_cmd drill_bit_temp_k drill_rpm edac_seu_count env_temp_k
+fault_stress flare_active fuel_lch4_t fuel_lh2_t fuel_lox_t full_duty_draw_kw
+gimbal_az_deg has_active_fault health heat_gen_kw heat_reject_kw heater_kw_cmd
+in_conjunction in_transit last_power_ratio last_thermal_ratio lch4_ullage_kpa lh2_ullage_kpa
+loop_a_kpa loop_b_kpa lox_ullage_kpa node_id nuclear_gen_kw orbital_debris_t
+public_beacon recipe_energy_mult recipe_streak repair_parts_needed_t sel_latched solar_dust_coat
+solar_flux solar_gen_kw stack_fouling stack_temp_k storage_cap_t storage_used_t
+tick ticks_to_lighting_change tps_integrity
+""".split())
+SITE_KEY_PREFIXES = ("inv_", "dep_")
+
+
+def _live_key(entry: str, key) -> bool:
+    if entry == "step_site":
+        return key in LIVE_SITE_KEYS or (isinstance(key, str) and key.startswith(SITE_KEY_PREFIXES))
+    return key in LIVE_TELEM_KEYS
+
 
 def lint_vm_report(path: Path, entry: str) -> tuple[list[str], list[str]]:
     """Return (errors, warnings) for one onboard script."""
@@ -83,14 +104,14 @@ def lint_vm_report(path: Path, entry: str) -> tuple[list[str], list[str]]:
 
     for node in ast.walk(tree):
         line = getattr(node, "lineno", "?")
-        if entry == "step":
+        if entry in ("step", "step_site"):
             if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "telem"
-                    and isinstance(node.slice, ast.Constant) and node.slice.value not in LIVE_TELEM_KEYS):
+                    and isinstance(node.slice, ast.Constant) and not _live_key(entry, node.slice.value)):
                 errs.append(f"Line {line}: telem[{node.slice.value!r}] is not in the live server's telemetry "
                             "(KeyError at T+0 on the stand); use telem.get(key, default) with a fallback")
             elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
                     and isinstance(node.func.value, ast.Name) and node.func.value.id == "telem" and node.args
-                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in LIVE_TELEM_KEYS):
+                    and isinstance(node.args[0], ast.Constant) and not _live_key(entry, node.args[0].value)):
                 warns.append(f"Line {line}: telem.get({node.args[0].value!r}) reads a key the live server does "
                              "not send; the default is what the script will get")
         if isinstance(node, ast.Tuple):
