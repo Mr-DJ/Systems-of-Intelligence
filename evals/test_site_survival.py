@@ -130,6 +130,9 @@ KNOWN_GAPS = {
     ("site_power_beam_v1.py", "loop_a_leak"): "never sets coolant_loop, so a leaking loop A is never isolated",
     ("site_power_beam_v1.py", "debris"): "never sets evade_conjunction",
     ("site_power_beam_v1.py", "seu"): "never sets edac_scrub",
+    # A spent upper stage has no payload duty to shed; the program only keeps it alive (live as edge-43311).
+    ("site_stage_keepalive_v1.py", "cme_inbound"): "no duty_cycle/enabled change for a CME (stage, no payload)",
+    ("site_stage_keepalive_v1.py", "bus_overheat"): "no duty derate when hot (stage, no payload duty)",
 }
 
 
