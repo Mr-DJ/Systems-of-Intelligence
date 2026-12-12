@@ -133,6 +133,8 @@ KNOWN_GAPS = {
     # A spent upper stage has no payload duty to shed; the program only keeps it alive (live as edge-43311).
     ("site_stage_keepalive_v1.py", "cme_inbound"): "no duty_cycle/enabled change for a CME (stage, no payload)",
     ("site_stage_keepalive_v1.py", "bus_overheat"): "no duty derate when hot (stage, no payload duty)",
+    ("site_stage_keepalive_v2.py", "cme_inbound"): "no duty_cycle/enabled change for a CME (stage, no payload)",
+    ("site_stage_keepalive_v2.py", "bus_overheat"): "no duty derate when hot (stage, no payload duty)",
 }
 
 
