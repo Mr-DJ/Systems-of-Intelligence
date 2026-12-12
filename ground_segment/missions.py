@@ -62,7 +62,7 @@ recorded sample of a queued onward burn.
 CLI (never sends anything itself; the armed daemon does):
   python -m ground_segment.missions add <mission_id> '<json>'
   python -m ground_segment.missions approve <mission_id> fuel|launch|onward
-  python -m ground_segment.missions resume <mission_id>
+  python -m ground_segment.missions resume <mission_id> [--force]
   python -m ground_segment.missions qualify <mission_id> <flight_id> <max_payload_t>
   python -m ground_segment.missions windows <mission_id> '[{"depart_tick": N, "tof_hours": H}, ...]'
   python -m ground_segment.missions list
@@ -169,19 +169,22 @@ def window_missed(m: Mission, tick: int) -> bool:
 
 
 def no_pass_skip(m: Mission, snapshot: dict) -> dict | None:
-    """The window whose burn is due on this tick but is not sent, because the craft is outside a comms pass:
-    the burn would be queued (store-and-forward) and solved late. None when the burn may go. A craft with no
-    `link_tier` in telemetry (or not in telemetry) is unknown, and unknown is not a reason to skip."""
+    """The burn that is due on this tick but is not sent, because the craft is outside a comms pass: the
+    burn would be queued (store-and-forward) and solved late. None when the burn may go. A craft with no
+    `link_tier` in telemetry (or not in telemetry) is unknown, and unknown is not a reason to skip.
+    A burn with no window has no deadline: it simply waits for the first tick in a pass (`depart_tick` None)."""
     d = m.data
     leg, tick = d.get("onward") or {}, snapshot.get("tick", 0)
-    window = _next_window(leg, tick)
-    if m.state != "AT_STOPOVER" or "onward" not in d.get("approved", []) or window is None or window[0] != tick:
+    timed, window = bool(_windows(leg)), _next_window(leg, tick)
+    if m.state != "AT_STOPOVER" or "onward" not in d.get("approved", []):
+        return None
+    if timed and (window is None or window[0] != tick):
         return None
     craft = _assembly(snapshot, leg.get("assembly_id") or d["assembly_id"]) or {}
     tier = craft.get("link_tier")  # PROTOCOL_ICD 5.3: high_gain_pass | low_rate_beacon | occluded_blackout
     if tier is None or tier == "high_gain_pass":
         return None
-    return {"depart_tick": tick + int(leg.get("lead_ticks", 1)), "link_tier": tier}
+    return {"depart_tick": tick + int(leg.get("lead_ticks", 1)) if timed else None, "link_tier": tier}
 
 
 def good_flight(outcome: str | None, periapsis_m: float | None) -> bool:
@@ -484,13 +487,19 @@ def qualify(conn: sqlite3.Connection, mission_id: str, flight_id: str, max_paylo
     return m
 
 
-def resume(conn: sqlite3.Connection, mission_id: str) -> Mission:
-    """Put a HOLD mission back where it stopped. The step's approval is cleared: a person approves it again."""
+def resume(conn: sqlite3.Connection, mission_id: str, force: bool = False) -> Mission:
+    """Put a HOLD mission back where it stopped. The step's approval is cleared: a person approves it again.
+    A mission whose craft was seen in transit while it was held at the stopover is not resumed without
+    `force`: a burn may already have run, and resuming would send a second one."""
     m = load(conn, mission_id)
     if m is None or m.state != "HOLD":
         raise ValueError(f"mission {mission_id!r} is not on HOLD")
+    if m.data.get("moved_while_held") is not None and not force:
+        raise ValueError(f"mission {mission_id!r}: the craft was seen in transit at tick {m.data['moved_while_held']} "
+                         "while the mission was on HOLD at the stopover, so an onward burn may already have run. "
+                         "Check where the craft is; `resume --force` sends another burn anyway")
     step = {"PLANNED": "fuel", "AWAITING_WEATHER": "launch", "AT_STOPOVER": "onward"}.get(m.data.get("hold_from"))
-    data = {k: v for k, v in m.data.items() if k not in ("hold_from", "hold_reason")}
+    data = {k: v for k, v in m.data.items() if k not in ("hold_from", "hold_reason", "moved_while_held")}
     data["approved"] = [s for s in data.get("approved", []) if s != step]
     m = replace(m, state=m.data.get("hold_from", "PLANNED"), data=data)
     save(conn, m)
@@ -505,6 +514,7 @@ class MissionPolicy:
     def decide(self, snapshot: dict, conn: sqlite3.Connection) -> list:
         from .daemon import Intent
         intents = []
+        self._watch_held_at_stopover(conn, snapshot)
         for m in active(conn):
             m = self._catch_up(conn, m, snapshot["tick"])
             m = self._queued_onward(conn, m, snapshot["tick"])
@@ -526,7 +536,7 @@ class MissionPolicy:
                 last = max(_windows(moved.data["onward"]))[0] + int(moved.data["onward"].get("lead_ticks", 1))
                 why = (f": the last window (departure tick {last}) was skipped because the craft was not in a "
                        f"comms pass (link_tier {skipped['link_tier']})"
-                       if skipped and skipped["depart_tick"] == last else "")
+                       if skipped and skipped.get("depart_tick") == last else "")
                 held = _hold(moved, f"the onward window was missed{why}; a late burn is not sent. Replan the "
                                     "transfer, set onward.windows, then resume")
                 save(conn, held, snapshot["tick"])
@@ -571,6 +581,26 @@ class MissionPolicy:
         self._warn_if_stuck_at_stopover(conn, before, m, tick)
 
     @staticmethod
+    def _watch_held_at_stopover(conn: sqlite3.Connection, snapshot: dict) -> None:
+        """A mission held at the stopover with no burn on record, whose craft then shows in transit: a burn
+        ran that the mission did not account for (a failure receipt that was not ours, a late queued burn).
+        Record it once and alert, so a later resume cannot send a second burn by accident."""
+        rows = conn.execute("SELECT mission_id FROM missions WHERE kind = 'launch' AND state = 'HOLD'").fetchall()
+        for (mission_id,) in rows:
+            m = load(conn, mission_id)
+            d = m.data
+            if d.get("hold_from") != "AT_STOPOVER" or d.get("onward_sent") or d.get("moved_while_held") is not None:
+                continue
+            ids = (d["assembly_id"], (d.get("onward") or {}).get("assembly_id"))
+            moving = next((i for i in ids if i and (_assembly(snapshot, i) or {}).get("in_transit")), None)
+            if moving:
+                from .daemon import alert
+                save(conn, replace(m, data={**d, "moved_while_held": snapshot["tick"]}), snapshot["tick"])
+                alert(conn, snapshot["tick"], mission_id,
+                      f"craft {moving} of held mission {mission_id} is in transit: an onward burn has run although "
+                      "none is recorded as sent. The mission will not resume without `resume --force`")
+
+    @staticmethod
     def _warn_if_stuck_at_stopover(conn: sqlite3.Connection, before: Mission, after: Mission, tick: int | None) -> None:
         if before.state == "AT_STOPOVER" and after.state == "HOLD":
             from .daemon import alert
@@ -588,11 +618,13 @@ class MissionPolicy:
         from .daemon import alert
         leg = m.data["onward"]
         nxt = _next_window(leg, snapshot["tick"] + 1)
+        which = "" if skip["depart_tick"] is None else f" for the window departing at tick {skip['depart_tick']}"
+        then = ("It goes on the first tick in a pass" if skip["depart_tick"] is None else
+                f"The next window is sent at tick {nxt[0]}" if nxt else "No window is left: the mission will HOLD")
         alert(conn, snapshot["tick"], m.mission_id,
-              f"onward burn of {m.mission_id} for the window departing at tick {skip['depart_tick']} was not sent: "
+              f"onward burn of {m.mission_id}{which} was not sent: "
               f"craft {leg.get('assembly_id') or m.data['assembly_id']} is not in a comms pass (link_tier "
-              f"{skip['link_tier']}), so the burn would be queued and run late. "
-              + (f"The next window is sent at tick {nxt[0]}" if nxt else "No window is left: the mission will HOLD"))
+              f"{skip['link_tier']}), so the burn would be queued and run late. {then}")
         m = replace(m, data={**m.data, "skipped_windows": m.data.get("skipped_windows", []) + [skip]})
         save(conn, m, snapshot["tick"])
         return m
@@ -693,7 +725,7 @@ def main(argv: list[str]) -> int:
     elif cmd == "approve":
         m = approve(conn, args[0], args[1])
     elif cmd == "resume":
-        m = resume(conn, args[0])
+        m = resume(conn, args[0], force="--force" in args[1:])
     elif cmd == "qualify":
         m = qualify(conn, args[0], args[1], float(args[2]))
     elif cmd == "windows":

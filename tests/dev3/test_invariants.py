@@ -46,7 +46,7 @@ PAD, STOP, FINAL = "earth_kourou", "leo_return", "lunar_orbit"
 STOPPED = ("HOLD", "FAILED", "DEPLOYED")
 
 # Invariants a seed may break because of a bug that is pinned below by an xfail test.
-KNOWN_BROKEN = {9, 11, 12}
+KNOWN_BROKEN = set()
 
 
 def unexplained(found):
@@ -311,7 +311,10 @@ class World:
             if m.state == "HOLD" and r.random() < 0.05:
                 if m.data.get("onward") and r.random() < 0.5:
                     ms.set_windows(self.db, m.mission_id, [{"depart_tick": self.tick + r.randint(2, 40), "tof_hours": 70.0}])
-                ms.resume(self.db, m.mission_id)
+                try:
+                    ms.resume(self.db, m.mission_id)
+                except ValueError:  # refused: the craft moved while the mission was held, so a burn may have run
+                    continue
                 self.epoch_of[m.mission_id] += 1
 
     def game(self):
@@ -553,9 +556,6 @@ def test_an_onward_burn_retried_after_a_server_error_is_not_posted_after_its_win
 
 
 
-@pytest.mark.xfail(strict=True, reason="BUG (daemon.hold_reason): an approved directive launch_transit for an assembly "
-                                       "whose telemetry has node_id null (in transit) raises AttributeError, so "
-                                       "tick_once fails on every tick until the assembly lands (fuzz seeds 0, 6, 9, ...)")
 def test_an_approved_directive_for_an_assembly_in_transit_does_not_crash_the_tick():
     db = open_db(":memory:")
     with db:
@@ -571,9 +571,6 @@ UNTIMED = {**LAUNCH, "onward": {"destination_node": FINAL, "tof_hours": 72.0}, "
            "approved": ["onward"]}
 
 
-@pytest.mark.xfail(strict=True, reason="BUG (missions.no_pass_skip): an onward burn with no windows is sent whatever "
-                                       "the craft's link_tier, so it is queued for a pass and runs late "
-                                       "(fuzz seeds 122, 298)")
 def test_an_onward_burn_without_windows_is_not_posted_outside_a_comms_pass():
     s = Script("m1", "AT_STOPOVER", UNTIMED)
     s.tick(20, assemblies=[{"assembly_id": "asm-1", "node_id": STOP, "in_transit": False,
@@ -581,9 +578,6 @@ def test_an_onward_burn_without_windows_is_not_posted_outside_a_comms_pass():
     assert s.posted == []
 
 
-@pytest.mark.xfail(strict=True, reason="BUG (missions.resume / MissionPolicy): after an onward burn closed failed, "
-                                       "telemetry showed the craft in transit, so a burn may have run; once it is back "
-                                       "at a node a resume plus approval sends a second onward burn (fuzz seed 122)")
 def test_a_second_onward_burn_is_not_sent_after_the_craft_was_seen_moving():
     s = Script("m1", "AT_STOPOVER", UNTIMED)
     here = [{"assembly_id": "asm-1", "node_id": STOP, "in_transit": False}]
@@ -592,7 +586,8 @@ def test_a_second_onward_burn_is_not_sent_after_the_craft_was_seen_moving():
     s.tick(21, assemblies=here)  # failed -> HOLD
     s.tick(22, assemblies=[{"assembly_id": "asm-1", "node_id": None, "in_transit": True}])  # it moved anyway
     s.tick(23, assemblies=here)
-    ms.resume(s.db, "m1")
-    ms.approve(s.db, "m1", "onward")
+    with pytest.raises(ValueError, match="seen in transit"):  # a plain resume is refused: a burn may have run
+        ms.resume(s.db, "m1")
     s.tick(24, assemblies=here)
     assert [t for t, w, b in s.posted if b["actions"][0]["kind"] == "launch_transit"] == [20]
+    assert ms.resume(s.db, "m1", force=True).state == "AT_STOPOVER"  # a person can still override
